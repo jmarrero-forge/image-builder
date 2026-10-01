@@ -2,8 +2,10 @@ package osbuild
 
 import (
 	"fmt"
+	"path"
 
 	"slices"
+	"strings"
 
 	"github.com/osbuild/image-builder/pkg/platform"
 )
@@ -59,4 +61,10 @@ func NewBootcInstallToFilesystemStage(options *BootcInstallToFilesystemOptions, 
 		Devices: devices,
 		Mounts:  reqMounts,
 	}, nil
+}
+
+// IsVarMountpoint returns true for /var and mountpoints below it.
+func IsVarMountpoint(target string) bool {
+	target = path.Clean(target)
+	return target == "/var" || strings.HasPrefix(target, "/var/")
 }
