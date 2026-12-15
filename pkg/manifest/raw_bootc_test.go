@@ -134,14 +134,74 @@ func TestRawBootcImageNonAbootNoneStillNeedsESP(t *testing.T) {
 	require.EqualError(t, err, "required mounts for bootupd stage [/boot/efi] missing")
 }
 
+// bootc may leave /var unseeded only when the post-install stages mount the
+// /var filesystems at boot: with fstab entries, or mount units on ostree.
+// UKI and aboot images (composefs) get no post-install stages.
+func TestRawBootcImageSerializeDeferVar(t *testing.T) {
+	type image struct {
+		name          string
+		unifiedKernel bool
+		aboot         bool
+	}
+	ostree := image{name: "ostree"}
+	uki := image{name: "uki", unifiedKernel: true}
+	aboot := image{name: "aboot", aboot: true}
+	fstab := osbuild.MOUNT_CONFIGURATION_FSTAB
+	units := osbuild.MOUNT_CONFIGURATION_UNITS
+	none := osbuild.MOUNT_CONFIGURATION_NONE
+	for _, tc := range []struct {
+		image       image
+		mountConfig osbuild.MountConfiguration
+		deferVar    bool
+		expectDefer bool
+	}{
+		{ostree, fstab, true, true},
+		{ostree, units, true, true},
+		{ostree, none, true, false},
+		{ostree, fstab, false, false},
+		{uki, fstab, true, false},
+		{uki, units, true, false},
+		{uki, none, true, false},
+		{aboot, fstab, true, false},
+		{aboot, units, true, false},
+		{aboot, none, true, false},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/defer=%v", tc.image.name, tc.mountConfig, tc.deferVar), func(t *testing.T) {
+			pipeline := makeFakeRawBootcPipeline()
+			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/var/opt", "/var/opt/app")
+			pipeline.UnifiedKernel = tc.image.unifiedKernel
+			pipeline.Aboot = tc.image.aboot
+			pipeline.DiskCustomizations.MountConfiguration = tc.mountConfig
+			pipeline.InstallVarMounts = true
+			pipeline.InstallDeferVar = tc.deferVar
+			serialized, err := pipeline.Serialize()
+			require.NoError(t, err)
+			stage := findStage("org.osbuild.bootc.install-to-filesystem", serialized.Stages)
+			require.NotNil(t, stage)
+			opts := stage.Options.(*osbuild.BootcInstallToFilesystemOptions)
+			assert.True(t, opts.InitializeVarMounts)
+			assert.Equal(t, tc.expectDefer, opts.DeferVar)
+		})
+	}
+}
+
 func TestRawBootcImageSerializeVarMounts(t *testing.T) {
 	bootMounts := []string{"/", "/boot", "/boot/efi"}
 	varMounts := []string{"/var/opt", "/var/opt/app"}
-	for _, installVarMounts := range []bool{false, true} {
-		t.Run(fmt.Sprintf("InstallVarMounts=%v", installVarMounts), func(t *testing.T) {
+	for _, tc := range []struct {
+		installVarMounts bool
+		installDeferVar  bool
+	}{
+		{false, false},
+		{false, true},
+		{true, false},
+		{true, true},
+	} {
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
 			pipeline := makeFakeRawBootcPipeline()
 			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/var/opt", "/var/opt/app", "/tmp")
-			pipeline.InstallVarMounts = installVarMounts
+			pipeline.InstallVarMounts = tc.installVarMounts
+			pipeline.InstallDeferVar = tc.installDeferVar
 			pipeline.OSCustomizations.Users = []users.User{{Name: "alice"}}
 			pipeline.OSCustomizations.SELinux = "targeted"
 			serialized, err := pipeline.Serialize()
@@ -149,14 +209,17 @@ func TestRawBootcImageSerializeVarMounts(t *testing.T) {
 
 			// Only a bootc that initializes /var filesystems gets them mounted.
 			expectedInstallMounts := bootMounts
-			if installVarMounts {
+			if tc.installVarMounts {
 				expectedInstallMounts = append(slices.Clone(bootMounts), varMounts...)
 			}
 			stage := findStage("org.osbuild.bootc.install-to-filesystem", serialized.Stages)
 			require.NotNil(t, stage)
 			assert.Equal(t, expectedInstallMounts, mountTargets(stage.Mounts))
 			// ...and asked to initialize them
-			assert.Equal(t, installVarMounts, stage.Options.(*osbuild.BootcInstallToFilesystemOptions).InitializeVarMounts)
+			opts := stage.Options.(*osbuild.BootcInstallToFilesystemOptions)
+			assert.Equal(t, tc.installVarMounts, opts.InitializeVarMounts)
+			// ...and not to seed /var below them, if it can
+			assert.Equal(t, tc.installVarMounts && tc.installDeferVar, opts.DeferVar)
 
 			// Customizations always see /var filesystems on top of the deployment,
 			// rather than hidden below its stateroot /var.
