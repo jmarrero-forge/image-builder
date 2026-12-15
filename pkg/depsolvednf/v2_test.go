@@ -230,6 +230,12 @@ func TestV2HandlerMakeDepsolveRequest(t *testing.T) {
 		SSLClientCert: "/cert",
 		SSLClientKey:  "/key",
 	}
+	basicAuthRepo := rpmmd.RepoConfig{
+		Name:     "basic",
+		BaseURLs: []string{"https://example.org/basic"},
+		Username: "user",
+		Password: "pass",
+	}
 	priorityRepo := rpmmd.RepoConfig{
 		Name:     "priority-repo",
 		BaseURLs: []string{"https://example.org/priority"},
@@ -486,6 +492,35 @@ func TestV2HandlerMakeDepsolveRequest(t *testing.T) {
 					"optional-metadata": ["filelists"]
 				}
 			}`, baseOS.Hash(), appstream.Hash(), mtlsRepo.Hash()),
+		},
+		{
+			name: "basic auth passed",
+			packageSets: []rpmmd.PackageSet{
+				{
+					Include:      []string{"pkg1"},
+					Repositories: []rpmmd.RepoConfig{baseOS, appstream, basicAuthRepo},
+				},
+			},
+			wantJSON: fmt.Sprintf(`{
+				"api_version": 2,
+				"command": "depsolve",
+				"module_platform_id": "platform:el8",
+				"releasever": "8",
+				"arch": "x86_64",
+				"cachedir": "/cache",
+				"arguments": {
+					"repos": [
+						{"id": %[1]q, "name": "baseos", "baseurl": ["https://example.org/baseos"]},
+						{"id": %[2]q, "name": "appstream", "baseurl": ["https://example.org/appstream"]},
+						{"id": %[3]q, "name": "basic", "baseurl": ["https://example.org/basic"], "username": "user", "password": "pass"}
+					],
+					"transactions": [
+						{"package-specs": ["pkg1"], "repo-ids": [%[1]q, %[2]q, %[3]q], "install_weak_deps": false}
+					],
+					"root_dir": "/root",
+					"optional-metadata": ["filelists"]
+				}
+			}`, baseOS.Hash(), appstream.Hash(), basicAuthRepo.Hash()),
 		},
 		{
 			name: "priority passed",
@@ -1415,6 +1450,45 @@ func TestV2HandlerToRPMMDPackageWithMTLS(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, "org.osbuild.mtls", rpmPkg.Secrets)
+}
+
+func TestV2HandlerToRPMMDPackageWithBasic(t *testing.T) {
+	v2Handler := newV2Handler()
+
+	repo := v2Repository{
+		ID:       "basic-repo",
+		Name:     "Basic Repo",
+		Username: "user",
+		Password: "pass",
+	}
+
+	pkg := v2Package{
+		Name:            "test-pkg",
+		Epoch:           0,
+		Version:         "1.0",
+		Release:         "1.el9",
+		Arch:            "x86_64",
+		RepoID:          "basic-repo",
+		Location:        "Packages/test-pkg.rpm",
+		RemoteLocations: []string{"https://example.com/test-pkg.rpm"},
+		Checksum:        &v2Checksum{Algorithm: "sha256", Value: "aaaa"},
+		Provides:        []v2Dependency{},
+		Requires:        []v2Dependency{},
+		RequiresPre:     []v2Dependency{},
+		Conflicts:       []v2Dependency{},
+		Obsoletes:       []v2Dependency{},
+		RegularRequires: []v2Dependency{},
+		Recommends:      []v2Dependency{},
+		Suggests:        []v2Dependency{},
+		Enhances:        []v2Dependency{},
+		Supplements:     []v2Dependency{},
+		Files:           []string{},
+	}
+	rpmmdRepo := v2Handler.toRPMMDRepoConfig(repo)
+	rpmPkg, err := v2Handler.toRPMMDPackage(pkg, &rpmmdRepo)
+	require.NoError(t, err)
+
+	assert.Equal(t, "org.osbuild.basic_auth", rpmPkg.Secrets)
 }
 
 func TestV2HandlerToRPMMDRelDepList(t *testing.T) {

@@ -191,6 +191,37 @@
         booting:
           - "s390utils-base"
       bootloader: "zipl"
+    riscv64_uefi_platform: &riscv64_uefi_platform
+      arch: "riscv64"
+      uefi_vendor: "{{.DistroVendor}}"
+      image_format: "raw"
+      packages: &riscv64_uefi_platform_packages
+        # XXX: this is needed to get a generic bootkernel,
+        # this should probably be part of any bootable img
+        # packagelist
+        uefi:
+          - "dracut-config-generic"
+          - "grub2-efi-riscv64"
+          - "grub2-efi-riscv64-modules"
+          - "shim-riscv64"
+      bootloader: "grub2"
+    riscv64_installer_platform: &riscv64_installer_platform
+      arch: "riscv64"
+      uefi_vendor: "{{.DistroVendor}}"
+      image_format: "qcow2"
+      qcow2_compat: "1.1"
+      packages:
+        <<: *riscv64_uefi_platform_packages
+        booting:
+          - "grub2-efi-riscv64-cdboot"
+        firmware:
+          - "linux-firmware"
+      build_packages:
+        booting:
+          - "shim-riscv64"
+          - "grub2-efi-riscv64"
+          - "grub2-efi-riscv64-cdboot"
+          - "grub2-efi-riscv64-modules"
 
   default_installer_config: &default_installer_config
     enabled_anaconda_modules:
@@ -460,7 +491,6 @@
       - &bios_boot_partition_guid "21686148-6449-6E6F-744E-656564454649"
       - &efi_system_partition_guid "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
       - &filesystem_data_guid "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
-      - &xboot_ldr_partition_guid "BC13C2FF-59E6-4262-A352-B275FD6F7172"
       - &lvm_partition_guid "E6D6D379-F507-44C2-A23C-238F2A3DF928"
       - &root_partition_x86_64_guid "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709"
 
@@ -515,6 +545,11 @@
         partitions:
           - <<: *default_partition_table_part_root_ppc64le
             bootable: true
+      riscv64:
+        type: "gpt"
+        partitions:
+          - *default_partition_table_part_efi
+          - *default_partition_table_part_root
 
   azure_common_grub2_config: &azure_common_grub2_config
     disable_recovery: true
@@ -1019,8 +1054,10 @@ image_types:
         image_format: "qcow2"
       - <<: *s390x_zipl_platform
         image_format: "qcow2"
+      - <<: *riscv64_uefi_platform
+        image_format: "qcow2"
     platforms_override:
-      conditions:
+      conditions: &ol_vhd_conditions
         "overriding supported platforms for oracle linux images":
           when:
             distro_name: "ol"
@@ -1268,7 +1305,7 @@ image_types:
               fstab_passno: 2
           - &oci_part_boot
             size: "1 GiB"
-            type: *xboot_ldr_partition_guid
+            type: *filesystem_data_guid
             payload_type: "filesystem"
             payload:
               type: "xfs"
@@ -1316,6 +1353,17 @@ image_types:
 
   vhd: &vhd
     <<: *qcow2
+    platforms_override:
+      conditions:
+        <<: *ol_vhd_conditions
+        "overriding supported platforms for oracle linux images":
+          when:
+            distro_name: "ol"
+          override:
+            - <<: *x86_64_bios_platform
+              image_format: "vhd"
+            - <<: *aarch64_platform
+              image_format: "vhd"
     # we have to reset the aliases otherwise this type
     # will inherit the name aliases causing a conflict
     name_aliases: []
@@ -1774,7 +1822,7 @@ image_types:
     blueprint:
       supported_options: *supported_options_disk
 
-  "ami-nvidia":
+  "ami-nvidia": &ami-nvidia
     <<: *ami
     name_aliases: []
     default_size: "20 GiB"
@@ -1929,6 +1977,12 @@ image_types:
         - *nvidia_gpu_tweaks_unit
     blueprint:
       supported_options: *supported_options_disk
+
+  "ami-nvidia-xz":
+    <<: *ami-nvidia
+    exports: ["xz"]
+    filename: "image.raw.xz"
+    compression: "xz"
 
   "ec2-ha":
     <<: *ec2
@@ -2603,6 +2657,152 @@ image_types:
     blueprint:
       supported_options: *supported_options_disk
 
+  # GCE 3P image without Google guest packages.
+  # Uses cloud-init for SSH/first-boot instead.
+  gce-3p:
+    filename: "image.tar.gz"
+    mime_type: "application/gzip"
+    image_func: "disk"
+    exports: ["archive"]
+    bootable: true
+    default_size: "20 GiB"
+    disk_image_gib_aligned: true
+    required_partition_sizes: *default_required_dir_sizes
+    platforms:
+      - <<: *x86_64_uefi_platform
+        image_format: "gce"
+    image_config:
+      kernel_options: ["biosdevname=0", "scsi_mod.use_blk_mq=Y", "console=ttyS0,38400n8d"]
+      time_synchronization:
+        servers:
+          - hostname: "metadata.google.internal"
+      firewall:
+        default_zone: "trusted"
+      enabled_services:
+        - "sshd"
+        - "rngd"
+        - "dnf-automatic.timer"
+        - "cloud-init"
+        - "cloud-init-local"
+        - "cloud-config"
+        - "cloud-final"
+      disabled_services:
+        - "sshd-keygen@"
+        - "reboot.target"
+      default_target: "multi-user.target"
+      keyboard:
+        keymap: "us"
+      dnf_config:
+        options:
+          config:
+            main:
+              ipresolve: "4"
+      dnf_automatic_config:
+        config:
+          commands:
+            apply_updates: true
+            upgrade_type: "security"
+      sshd_config:
+        config:
+          PasswordAuthentication: false
+          ClientAliveInterval: 420
+          PermitRootLogin: false
+      update_default_kernel: true
+      default_kernel: "kernel-core"
+      # XXX: ensure the "old" behavior is preserved (that is
+      # likely a bug) where for GCE the sysconfig network
+      # options are not set because the merge of imageConfig
+      # is shallow and the previous setup was changing the
+      # kernel without also changing the network options.
+      sysconfig: {}
+      modprobe:
+        - filename: "blacklist-floppy.conf"
+          commands:
+            - command: blacklist
+              modulename: "floppy"
+    partition_table:
+      # TODO: the base partition table still contains the BIOS boot
+      # partition, but the image is UEFI-only
+      <<: *default_partition_tables
+    package_sets:
+      os:
+        - include:
+            - "@core"
+            - "langpacks-en"  # not in Google's KS
+            - "acpid"
+            - "dnf-automatic"
+            - "net-tools"
+            - "python3"
+            - "rng-tools"
+            - "tar"
+            - "vim"
+            - "cloud-init"
+            # needed by cloud-init to resize the root partition
+            - "cloud-utils-growpart"
+            # Not explicitly included in GCP kickstart, but present on the image
+            # for time synchronization
+            - "chrony"
+            - "timedatex"
+            # EFI
+            - "grub2-tools"
+            - "grub2-tools-minimal"
+            # Performance tuning
+            - "tuned"
+          exclude:
+            - "alsa-utils"
+            - "b43-fwcutter"
+            - "dmraid"
+            - "dracut-config-rescue"
+            - "eject"
+            - "gpm"
+            - "irqbalance"
+            - "microcode_ctl"
+            - "smartmontools"
+            - "aic94xx-firmware"
+            - "atmel-firmware"
+            - "b43-openfwwf"
+            - "bfa-firmware"
+            - "ipw2100-firmware"
+            - "ipw2200-firmware"
+            - "ivtv-firmware"
+            - "iwl100-firmware"
+            - "iwl105-firmware"
+            - "iwl135-firmware"
+            - "iwl1000-firmware"
+            - "iwl2000-firmware"
+            - "iwl2030-firmware"
+            - "iwl3160-firmware"
+            - "iwl3945-firmware"
+            - "iwl4965-firmware"
+            - "iwl5000-firmware"
+            - "iwl5150-firmware"
+            - "iwl6000-firmware"
+            - "iwl6000g2a-firmware"
+            - "iwl6050-firmware"
+            - "iwl7260-firmware"
+            - "kernel-firmware"
+            - "libertas-usb8388-firmware"
+            - "ql2100-firmware"
+            - "ql2200-firmware"
+            - "ql23xx-firmware"
+            - "ql2400-firmware"
+            - "ql2500-firmware"
+            - "rt61pci-firmware"
+            - "rt73usb-firmware"
+            - "xorg-x11-drv-ati-firmware"
+            - "zd1211-firmware"
+            # RHBZ#2075815
+            - "qemu-guest-agent"
+          conditions:
+            "add insights client on rhel":
+              when:
+                distro_name: "rhel"
+              append:
+                include:
+                  - "insights-client"
+    blueprint:
+      supported_options: *supported_options_disk
+
   "azure-cvm":
     <<: *vhd
     filename: "disk.vhd.xz"
@@ -2722,7 +2922,15 @@ image_types:
     iso_label: "Unknown"
     exports: ["bootiso"]
     required_partition_sizes: *default_required_dir_sizes
-    installer_config: *default_installer_config
+    installer_config:
+      <<: *default_installer_config
+      conditions:
+        "riscv64 needs device tree blobs on the ISO":
+          when:
+            arch: "riscv64"
+          shallow_merge:
+            copy_dtbs_to_iso: true
+            copy_dtbs_to_esp: true
     iso_config: *default_iso_config
     image_config:
       locale: "en_US.UTF-8"
@@ -2731,6 +2939,7 @@ image_types:
       - *aarch64_installer_platform
       - *ppc64le_installer_platform
       - *s390x_installer_platform
+      - *riscv64_installer_platform
     platforms_override:
       conditions:
         "RHEL 10.1+ adds FIPS menu":
@@ -2745,6 +2954,8 @@ image_types:
               fips_menu: true
             # s390x iso has no boot menu
             - <<: *s390x_installer_platform
+            # no fips on riscv64 either
+            - <<: *riscv64_installer_platform
     package_sets:
       installer:
         - include:

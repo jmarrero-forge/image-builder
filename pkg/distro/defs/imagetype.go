@@ -137,6 +137,10 @@ func newImageTypeFrom(d *distribution, ar *architecture, imgYAML ImageTypeYAML) 
 	if imageConfig == nil {
 		return imageType{}, fmt.Errorf("image type initialisation failed: nil image config for %s %s %s", d.Name(), ar.Name(), imgYAML.Name())
 	}
+	imageConfig, err = expandKernelOptions(imageConfig, d.ID(), ar.Name())
+	if err != nil {
+		return imageType{}, err
+	}
 	it.imageConfig = *imageConfig
 
 	installerConfig, err := imgYAML.InstallerConfig(d.ID(), ar.Name())
@@ -180,6 +184,8 @@ func newImageTypeFrom(d *distribution, ar *architecture, imgYAML ImageTypeYAML) 
 		it.image = ostreeSimplifiedInstallerImage
 	case "tar":
 		it.image = tarImage
+	case "initramfs":
+		it.image = initramfsImage
 	case "network-installer":
 		it.image = networkInstallerImage
 	case "pxe_tar":
@@ -540,7 +546,7 @@ func (t *imageType) checkOptions(bp *blueprint.Blueprint, options distro.ImageOp
 
 	d := t.Arch().Distro()
 	switch idLike := d.IDLike(); idLike {
-	case manifest.DISTRO_FEDORA, manifest.DISTRO_ELN, manifest.DISTRO_EL7, manifest.DISTRO_EL10:
+	case manifest.DISTRO_FEDORA, manifest.DISTRO_ELN, manifest.DISTRO_EL7, manifest.DISTRO_EL10, manifest.DISTRO_EL11:
 		// no specific options checkers
 	case manifest.DISTRO_EL8:
 		if err := checkOptionsRhel8(t, bp); err != nil {

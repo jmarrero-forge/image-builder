@@ -201,8 +201,7 @@
         "ec2-ha",
         "ec2-cvm",
         "edge-container",
-        "gce",
-        "gce-rhui",
+        "gce*",
         "image-installer",
         "live-installer",
         "minimal-raw",
@@ -228,10 +227,11 @@
     "path": "./configs/empty.json",
     "filters": {
       "distros": [
-        "rhel-10.2"
+        "rhel-10.*"
       ],
       "image-types": [
-        "ami-nvidia"
+        "ami-nvidia",
+        "ami-nvidia-xz"
       ]
     }
   },
@@ -840,10 +840,10 @@
     }
   },
   {
-    "path": "./configs/f43-x86-cuda-drivers.json",
+    "path": "./configs/f44-x86-cuda-drivers.json",
     "filters": {
       "distros": [
-        "fedora-43"
+        "fedora-44"
       ],
       "arches": [
         "x86_64"
@@ -890,6 +890,34 @@
       "arches": [],
       "image-types": [
         "minimal-raw-xz"
+      ]
+    }
+  },
+  {
+    "path": "./configs/empty.json",
+    "filters": {
+      "distros": [
+        "fedora*"
+      ],
+      "arches": [
+        "x86_64"
+      ],
+      "image-types": [
+        "initramfs"
+      ]
+    }
+  },
+  {
+    "path": "./configs/initramfs-smoke.json",
+    "filters": {
+      "distros": [
+        "fedora*"
+      ],
+      "arches": [
+        "x86_64"
+      ],
+      "image-types": [
+        "initramfs"
       ]
     }
   }

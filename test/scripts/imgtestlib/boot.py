@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import signal
 import string
@@ -20,6 +21,7 @@ from .vm import QEMU, get_free_port, use_ovmf_variants
 
 BASE_TEST_EXEC = "check-host-config-"  # + arch
 WSL_TEST_SCRIPT = "test/scripts/wsl-entrypoint.bat"
+INITRAMFS_BOOT_TIMEOUT = 120
 # We need up to 15 minutes for full Anaconda ISO installations
 # But in some cases the CI systems are even slower, so use 1800s
 ISO_BOOT_TIMEOUT = 1800
@@ -52,6 +54,40 @@ def get_azure_config():
     }
     ensure_env_vars(env_vars)
     return env_vars
+
+
+def get_gcp_config():
+    env_vars = {
+        "project": os.environ.get("GCP_PROJECT"),
+        "bucket": os.environ.get("GCP_BUCKET"),
+        "region": os.environ.get("GCP_REGION"),
+    }
+    ensure_env_vars(env_vars)
+    env_vars["zone"] = os.environ.get("GCP_ZONE")
+    env_vars["subnet"] = os.environ.get("GCP_SUBNET")
+    return env_vars
+
+
+def gcp_os_family(distro):
+    """Map distro name to osbuild-upload-gcp --os-family for guest OS features."""
+    if distro.startswith("rhel-8") or distro.startswith("centos-8"):
+        return "rhel-8"
+    if distro.startswith("rhel-10") or distro.startswith("centos-10"):
+        return "rhel-10"
+    if distro.startswith("fedora"):
+        return "fedora"
+    return "rhel-9"
+
+
+def gcp_image_name(distro):
+    # GCE image names only accept lowercase letters, digits, and hyphens.
+    name = re.sub(r"[^a-z0-9-]", "-", distro.lower())
+    return f"{name}-{uuid.uuid4()}"
+
+
+def gcp_upload_object_name():
+    # GCE only imports image archives whose object names end in .tar.gz.
+    return f"osbuild-upload-{uuid.uuid4()}.tar.gz"
 
 
 def get_wsl_config():
@@ -206,6 +242,20 @@ def arch_to_goarch(arch):
     if goarch is None:
         return arch
     return goarch
+
+
+def aws_instance_type(arch):
+    """
+    Return the EC2 instance type to boot test images of the given architecture on.
+    """
+    mapping = {
+        "x86_64": "t3.small",
+        "aarch64": "t4g.medium",
+    }
+    instance_type = mapping.get(arch.lower())
+    if instance_type is None:
+        raise RuntimeError(f"no EC2 instance type configured for architecture {arch!r}")
+    return instance_type
 
 
 def make_check_host_config(arch):
@@ -502,6 +552,8 @@ def cmd_boot_aws(distro, arch, image_type, image_name, privkey, pubkey, image_pa
     make_check_host_config(arch)
     aws_config = get_aws_config()
 
+    instance_type = aws_instance_type(arch)
+
     # we special case rhel 7.9 here as it doesn't 'actually exist' in the definitions
     # for image-builder
     if distro == "rhel-7.9" and image_type == "ec2":
@@ -521,7 +573,7 @@ def cmd_boot_aws(distro, arch, image_type, image_name, privkey, pubkey, image_pa
                "--access-key-id", aws_config["key_id"],
                "--secret-access-key", aws_config["secret_key"],
                "--region", aws_config["region"],
-               "--arch", arch,
+               "--instance-type", instance_type,
                "--ami", ami_id,
                "--username", "osbuild",
                "--ssh-privkey", privkey,
@@ -602,6 +654,53 @@ def boot_oci(distro, arch, image_path, config):
                     runcmd_nc(run_cmd, extra_env=oci_env)
 
 
+def upload_to_gcp(distro, image_name, image_path):
+    """Upload a GCE image tarball via osbuild-upload-gcp; returns the Compute image name."""
+    gcp_config = get_gcp_config()
+    object_name = gcp_upload_object_name()
+    cmd = ["go", "run", "./cmd/osbuild-upload-gcp",
+           "--bucket", gcp_config["bucket"],
+           "--object", object_name,
+           "--regions", gcp_config["region"],
+           "--os-family", gcp_os_family(distro),
+           "--image-name", image_name,
+           "--image", image_path]
+    cred_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if cred_path:
+        cmd.extend(["--cred-path", cred_path])
+    stdout, stderr = runcmd(cmd)
+    print(stderr.decode())
+    print(stdout.decode())
+    return image_name
+
+
+def boot_gce(distro, arch, image_path, config):
+    cmd = [BASE_TEST_EXEC+arch, config]
+    make_check_host_config(arch)
+    with create_ssh_key() as (privkey, pubkey):
+        name = gcp_image_name(distro)
+        image_name = upload_to_gcp(distro, name, image_path)
+        gcp_config = get_gcp_config()
+        with TemporaryDirectory() as tmpdir:
+            pubkey_file = os.path.join(tmpdir, "authorized_keys")
+            with open(pubkey_file, "w", encoding="utf-8") as pubkey_fp:
+                pubkey_fp.write(pathlib.Path(pubkey).read_text(encoding="utf-8"))
+            run_cmd = ["go", "run", "./cmd/boot-gcp", "run",
+                       "--project", gcp_config["project"],
+                       "--region", gcp_config["region"],
+                       "--image", image_name,
+                       "--arch", arch,
+                       "--username", "osbuild",
+                       "--ssh-privkey", privkey,
+                       "--ssh-pubkey", pubkey_file,
+                       *cmd]
+            if gcp_config["zone"]:
+                run_cmd.extend(["--zone", gcp_config["zone"]])
+            if gcp_config["subnet"]:
+                run_cmd.extend(["--subnet", gcp_config["subnet"]])
+            runcmd_nc(run_cmd)
+
+
 def boot_vhd(distro, arch, image_path, config):
     cmd = [BASE_TEST_EXEC+arch, config]
     make_check_host_config(arch)
@@ -655,6 +754,27 @@ def boot_wsl(distro, arch, image_path, config):
             runcmd_nc(cmd)
 
 
+def boot_initramfs(image_path):
+    kernel = pathlib.Path("/boot") / f"vmlinuz-{os.uname().release}"
+    if not kernel.is_file():
+        raise RuntimeError(f"Running host kernel image not found at {kernel}")
+
+    cmd = ["./test/scripts/boot-initramfs", str(kernel), image_path]
+    try:
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=INITRAMFS_BOOT_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired as exc:
+        if exc.output:
+            print(exc.output.decode(errors="replace"), end="")
+        raise RuntimeError(f"Initramfs boot timed out after {INITRAMFS_BOOT_TIMEOUT}s") from exc
+
+    output = result.stdout.decode(errors="replace")
+    print(output, end="")
+    result.check_returncode()
+    if "image-builder initramfs: PASS" not in output.splitlines():
+        raise RuntimeError("Initramfs did not report a successful boot")
+
+
 # pylint: disable=too-many-branches
 @log_section("Booting image")
 def boot_image(search_path, build_config_path, keep_booted=False):
@@ -697,12 +817,16 @@ def boot_image(search_path, build_config_path, keep_booted=False):
             distro, arch, image_type, image_path, build_config_path, iso_embedded_ks_path)
     elif image_type in ("pxe-tar-xz"):
         boot_qemu_pxe(arch, image_path)
+    elif image_type == "initramfs":
+        boot_initramfs(image_path)
     elif image_type in ("ami", "ec2", "ec2-ha", "ec2-sap", "edge-ami", "cloud-ec2"):
         boot_ami(distro, arch, image_type, image_path, build_config_path)
     elif image_type in ("vhd"):
         boot_vhd(distro, arch, image_path, build_config_path)
     elif image_type in ("oci"):
         boot_oci(distro, arch, image_path, build_config_path)
+    elif image_type in ("gce", "gce-rhui", "cloud-gce"):
+        boot_gce(distro, arch, image_path, build_config_path)
     elif image_type in ("wsl", "generic-wsl"):
         if distro == "fedora-41":
             print(f"{distro} {image_type} boot tests are not supported, fails on wsl import")

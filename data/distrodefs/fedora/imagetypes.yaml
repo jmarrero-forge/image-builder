@@ -51,228 +51,65 @@
       - "geolite2-country"
       - "plymouth"
 
-  anaconda_pkgset: &anaconda_pkgset
-    include:
-      - "aajohan-comfortaa-fonts"
-      - "abattis-cantarell-fonts"
-      - "alsa-firmware"
-      - "alsa-tools-firmware"
-      - "anaconda"
-      - "anaconda-dracut"
-      - "anaconda-install-img-deps"
-      - "atheros-firmware"
-      - "audit"
-      - "bind-utils"
-      - "bitmap-fangsongti-fonts"
-      - "brcmfmac-firmware"
-      - "bzip2"
-      - "cryptsetup"
-      - "curl"
-      - "dbus-x11"
-      - "dejavu-sans-fonts"
-      - "dejavu-sans-mono-fonts"
-      - "device-mapper-persistent-data"
-      - "dnf"
-      - "dracut-config-generic"
-      - "dracut-network"
-      - "ethtool"
-      - "fcoe-utils"
-      - "ftp"
-      - "gdb-gdbserver"
-      - "gdisk"
-      - "glibc-all-langpacks"
-      - "gnome-kiosk"
-      - "google-noto-sans-cjk-ttc-fonts"
-      - "grubby"
-      - "gsettings-desktop-schemas"
-      - "hdparm"
-      - "hexedit"
-      - "hostname"
-      - "initscripts"
-      - "ipmitool"
-      - "iwlwifi-dvm-firmware"
-      - "iwlwifi-mvm-firmware"
-      - "jomolhari-fonts"
-      - "kacst-farsi-fonts"
-      - "kacst-qurn-fonts"
-      - "kbd"
-      - "kbd-misc"
-      - "kdump-anaconda-addon"
-      - "kernel"
-      - "khmeros-base-fonts"
-      - "less"
-      - "libblockdev-lvm-dbus"
-      - "libibverbs"
-      - "libreport-plugin-bugzilla"
-      - "libreport-plugin-reportuploader"
-      - "librsvg2"
-      - "linux-firmware"
-      - "lldpad"
-      - "lohit-assamese-fonts"
-      - "lohit-bengali-fonts"
-      - "lohit-devanagari-fonts"
-      - "lohit-gujarati-fonts"
-      - "lohit-gurmukhi-fonts"
-      - "lohit-kannada-fonts"
-      - "lohit-odia-fonts"
-      - "lohit-tamil-fonts"
-      - "lohit-telugu-fonts"
-      - "lsof"
-      - "madan-fonts"
-      - "mtr"
-      - "mt-st"
-      - "net-tools"
-      - "nfs-utils"
-      - "nmap-ncat"
-      - "nm-connection-editor"
-      - "nss-tools"
-      - "openssh-clients"
-      - "openssh-server"
-      - "ostree"
-      - "pciutils"
-      - "perl-interpreter"
-      - "pigz"
-      - "plymouth"
-      - "prefixdevname"
-      - "python3-pyatspi"
-      - "rdma-core"
-      - "realtek-firmware"
-      - "rit-meera-new-fonts"
-      - "rng-tools"
-      - "rpcbind"
-      - "rpm-ostree"
-      - "rsync"
-      - "rsyslog"
-      - "selinux-policy-targeted"
-      - "sg3_utils"
-      - "sil-abyssinica-fonts"
-      - "sil-padauk-fonts"
-      - "sil-scheherazade-new-fonts"
-      - "smartmontools"
-      - "spice-vdagent"
-      - "strace"
-      - "systemd"
-      - "tar"
-      - "thai-scalable-waree-fonts"
-      - "udisks2"
-      - "udisks2-iscsi"
-      - "usbutils"
-      - "vim-minimal"
-      - "volume_key"
-      - "wget"
-      - "xfsdump"
-      - "xfsprogs"
-      - "xorg-x11-drivers"
-      - "xorg-x11-fonts-misc"
-      - "xorg-x11-server-Xorg"
-      - "xorg-x11-xauth"
-      - "metacity"
-      - "xrdb"
-      - "xz"
-    conditions:
-      "grub common packages anaconda pkgs":
-        when:
-          # grub2 is used on all architectures, except s390x
-          not_arch: "s390x"
-        append:
-          include:
-            - "grub2-tools"
-            - "grub2-tools-extra"
-            - "grub2-tools-minimal"
-      "x86_64 specific anaconda pkgs":
-        when:
-          arch: "x86_64"
-        append:
-          include:
-            - "biosdevname"
-            - "dmidecode"
-            - "efibootmgr"
-            - "grub2-tools-efi"
-            - "memtest86+"
-      "aarch64 specific anaconda pkgs":
-        when:
-          arch: "aarch64"
-        append:
-          include:
-            - "dmidecode"
-            - "efibootmgr"
-
-  network_installer_pkgset: &network_installer_pkgset
+  # Package set used for the Anaconda installer environment; this is shared across all installers
+  # that have this.
+  anaconda_installer_pkgset: &anaconda_installer_pkgset
     include:
       - anaconda
-      - anaconda-install-img-deps
-      - ostree
-      - rpm-ostree
-      - pigz
-      - audit
-      - bind-utils
-      - kernel
-      - kernel-modules
-      - kernel-modules-extra
-      - grubby
-      - glibc-all-langpacks
-      - plymouth
       - anaconda-dracut
-      - dracut-network
-      - dracut-config-generic
-      - initscripts
-      - cryptsetup
-      - rpcbind
-      - kbd
-      - kbd-misc
-      - tar
-      - xz
-      - curl
-      - bzip2
-      - rsyslog
-      - device-mapper-persistent-data
-      - xfsdump
-      - volume_key
-      - nss-tools
-      - selinux-policy-targeted
+      - anaconda-install-img-deps
       - audit
-      - ethtool
-      - openssh-server
-      - nfs-utils
-      - openssh-clients
-      - net-tools
       - bridge-utils
-      - nmap-ncat
-      - prefixdevname
-      - pciutils
-      - usbutils
-      - ipmitool
-      - mt-st
-      - smartmontools
+      - bzip2
+      - cryptsetup
+      - default-fonts-other-sans
+      - ethtool
+      - glibc-all-langpacks
+      - google-noto-sans-cjk-fonts
+      - grubby
       - hdparm
+      - initscripts
+      - ipmitool
+      - kernel
+      - kernel-modules-extra
+      - mt-st
+      - net-tools
+      - nfs-utils
+      - nmap-ncat
+      - nss-tools
+      - openssh-clients
+      - openssh-server
+      - pigz
+      - plymouth
+      - prefixdevname
       - rdma-core
       - rng-tools
-      - nvme-cli
-      - default-fonts-core-sans
-      - default-fonts-other-sans
-      - google-noto-sans-cjk-fonts
-      - gdb-gdbserver
-      - libreport-plugin-bugzilla
-      - libreport-plugin-reportuploader
+      - rsyslog
+      - selinux-policy-targeted
+      - usbutils
+      - volume_key
+      - xfsdump
+
+      # Debugging, bug reporting, and accessibility tools.
       - fpaste
+      - gdb-gdbserver
       - python3-pyatspi
-      - nano
-      - nano-default-editor
-      - vim-minimal
-      - strace
-      - lsof
-      - dump
-      - less
-      - wget2-wget
-      - rsync
+
+      # Editors, network and disk tools, system diagnostics, and SPICE guest integration.
       - bind-utils
+      - dump
       - ftp
-      - mtr
-      - vconfig
-      - spice-vdagent
       - gdisk
       - hexedit
+      - less
+      - mtr
+      - nano-default-editor
       - sg3_utils
+      - spice-vdagent
+      - strace
+      - vconfig
+      - vim-minimal
+      - wget2-wget
     conditions:
       "x86_64 specific anaconda pkgs":
         when:
@@ -288,12 +125,6 @@
             - dmidecode
 
   cloud_init_services: &cloud_init_services
-    - "cloud-init.service"
-    - "cloud-config.service"
-    - "cloud-final.service"
-    - "cloud-init-local.service"
-
-  cloud_init_services_f43plus: &cloud_init_services_f43plus
     - "cloud-init-network.service"
     - "cloud-config.service"
     - "cloud-final.service"
@@ -666,27 +497,9 @@
         - "NetworkManager.service"
         - "firewalld.service"
         - "sshd.service"
-        - "greenboot-grub2-set-counter"
-        - "greenboot-grub2-set-success"
         - "greenboot-healthcheck"
-        - "greenboot-rpm-ostree-grub2-check-fallback"
-        - "greenboot-status"
-        - "greenboot-task-runner"
-        - "redboot-auto-reboot"
-        - "redboot-task-runner"
         - "bootloader-update"
       kernel_options: *ostree_deployment_kernel_options
-      conditions:
-        "f43 uses new greenboot":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            enabled_services:
-              - "NetworkManager.service"
-              - "firewalld.service"
-              - "sshd.service"
-              - "greenboot-healthcheck"
-              - "bootloader-update"
 
     iot: &image_config_iot
       <<: *image_config_iot_enabled_services
@@ -911,7 +724,6 @@
         size: "500 MiB"
       - &server_partition_table_part_boot
         <<: *default_partition_table_part_boot
-        type: *xboot_ldr_partition_guid
         payload:
           <<: *default_partition_table_part_boot_payload
           type: "xfs"
@@ -931,7 +743,7 @@
                 mountpoint: "/"
                 fstab_options: "defaults"
 
-      # Fedora Cloud uses BTRFS and ext4 boot
+      # Fedora Cloud uses Btrfs, with a separate ext4 /boot on s390x
       - &cloud_partition_table_part_bios
         <<: *default_partition_table_part_bios
         size: "2 MiB"
@@ -940,7 +752,6 @@
         size: "100 MiB"
       - &cloud_partition_table_part_boot
         <<: *default_partition_table_part_boot
-        type: *xboot_ldr_partition_guid
         payload:
           <<: *default_partition_table_part_boot_payload
           type: "ext4"
@@ -999,38 +810,6 @@
             type: *filesystem_linux_lvm_dosid
 
     cloud_partition_tables: &cloud_partition_tables
-      x86_64:
-        type: "gpt"
-        partitions:
-          - *cloud_partition_table_part_bios
-          - *cloud_partition_table_part_efi
-          - *cloud_partition_table_part_boot
-          - <<: *cloud_partition_table_part_root
-            type: *root_partition_guid_x86_64
-      aarch64:
-        type: "gpt"
-        partitions:
-          - *cloud_partition_table_part_efi
-          - *cloud_partition_table_part_boot
-          - <<: *cloud_partition_table_part_root
-            type: *root_partition_guid_aarch64
-      ppc64le:
-        type: "gpt"
-        partitions:
-          - size: "8 MiB"
-            type: *prep_boot_partition_guid
-          - *cloud_partition_table_part_boot
-          - <<: *cloud_partition_table_part_root
-            type: *root_partition_guid_ppc64le
-      s390x:
-        type: "dos"
-        partitions:
-          - <<: *cloud_partition_table_part_boot
-            type: *filesystem_linux_dosid
-          - <<: *cloud_partition_table_part_root
-            type: *filesystem_linux_dosid
-
-    cloud_partition_tables_with_boot_on_btrfs: &cloud_partition_tables_with_boot_on_btrfs
       x86_64:
         type: "gpt"
         partitions:
@@ -1117,7 +896,6 @@
           - *default_partition_table_part_efi
           - &minimal_raw_partition_table_part_boot
             <<: *default_partition_table_part_boot
-            type: *xboot_ldr_partition_guid
           - &minimal_raw_partition_table_part_root
             <<: *default_partition_table_part_root
       aarch64: &minimal_raw_partition_table_aarch64
@@ -1329,12 +1107,6 @@
         required_partition_sizes: *default_required_dir_sizes
         partition_table:
           <<: *cloud_partition_tables
-        partition_tables_override:
-          conditions:
-            "f44 and up have /boot on btrfs":
-              when:
-                version_greater_or_equal: "44"
-              override: *cloud_partition_tables_with_boot_on_btrfs
         image_config: &cloud_base_image_config
           default_kernel: "kernel-core"
           kernel_options:
@@ -1376,6 +1148,16 @@
       erofs_options: *atomic_erofs_options
     installer_config: &atomic_installer_installer_config_common
       <<: *default_installer_config
+      enabled_anaconda_modules: &ostree_installer_enabled_anaconda_modules
+        - "org.fedoraproject.Anaconda.Modules.Localization"
+        - "org.fedoraproject.Anaconda.Modules.Network"
+        - "org.fedoraproject.Anaconda.Modules.Payloads"
+        - "org.fedoraproject.Anaconda.Modules.Runtime"
+        - "org.fedoraproject.Anaconda.Modules.Security"
+        - "org.fedoraproject.Anaconda.Modules.Services"
+        - "org.fedoraproject.Anaconda.Modules.Storage"
+        - "org.fedoraproject.Anaconda.Modules.Timezone"
+        - "org.fedoraproject.Anaconda.Modules.Users"
       install_weak_deps: false
       default_menu: 1
       iso_files:
@@ -1389,7 +1171,7 @@
       kernel_options:
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
     platforms:
       - *x86_64_installer_platform
       - *aarch64_installer_platform
@@ -1466,19 +1248,7 @@ image_types:
     exports: ["archive"]
     required_partition_sizes: *default_required_dir_sizes
     image_config: &image_config_vagrant
-      conditions:
-        "f42 and below cloud init service names":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services
-        "f43 and above new cloud init service names":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services_f43plus
+      enabled_services: *cloud_init_services
       default_target: "multi-user.target"
       kernel_options: *generic_kernel_options
       users:
@@ -1530,19 +1300,7 @@ image_types:
     image_config: &image_config_qcow2
       default_target: "multi-user.target"
       kernel_options: *generic_kernel_options
-      conditions:
-        "f42 and below cloud init service names":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services
-        "f43 and above new cloud init service names":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services_f43plus
+      enabled_services: *cloud_init_services
     partition_table:
       <<: *default_partition_tables
     package_sets:
@@ -1633,19 +1391,7 @@ image_types:
         image_format: "vmdk"
     image_config:
       locale: "en_US.UTF-8"
-      conditions:
-        "f42 and below cloud init service names":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services
-        "f43 and above new cloud init service names":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services_f43plus
+      enabled_services: *cloud_init_services
       kernel_options: *generic_kernel_options
     partition_table:
       <<: *default_partition_tables
@@ -1820,25 +1566,7 @@ image_types:
             - "xfsprogs"
             - "xz"
             - "zram-generator"
-          conditions:
-            "f42 and below uses basesystem":
-              when:
-                version_less_than: "43"
-              append:
-                include:
-                  - "basesystem"
-            "f43+ needs the filesystem pkg":
-              when:
-                version_greater_or_equal: "43"
-              append:
-                include:
-                  - "filesystem"
-            "f44 does not have ssh-key-dir":
-              when:
-                version_less_than: "44"
-              append:
-                include:
-                  - "ssh-key-dir"
+            - "filesystem"
     blueprint:
       supported_options: *supported_options_ostree_commit
 
@@ -1962,12 +1690,6 @@ image_types:
       - *riscv64_uefi_platform
     disk_config:
       mount_configuration: "units"
-      conditions:
-        "f42 and below was quite different":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            mount_configuration: "fstab"
     image_config:
       # NOTE: initial-setup doesn't allow a system to be reconfigured
       # NOTE: if certain files are already configured (locale, users,
@@ -1992,19 +1714,6 @@ image_types:
         - "sshd.service"
       kernel_options:
         - "rw"
-      conditions:
-        "f42 and below was quite different":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            install_weak_deps: true
-            enabled_services:
-              - "NetworkManager.service"
-              - "initial-setup.service"
-              - "sshd.service"
-              - "firewalld.service"
-            kernel_options:
-              - "ro"
     partition_table:
       <<: *minimal_raw_partition_tables
     package_sets:
@@ -2023,13 +1732,8 @@ image_types:
             - "realtek-firmware"
           exclude:
             - "dracut-config-rescue"
+            - "firewalld"
           conditions:
-            "no firewalld on f43+":
-              when:
-                version_greater_or_equal: "43"
-              append:
-                exclude:
-                  - "firewalld"
             "x86_64 uefi packages":
               when:
                 arch: "x86_64"
@@ -2066,6 +1770,7 @@ image_types:
     required_partition_sizes: *default_required_dir_sizes
     installer_config:
       <<: *default_installer_config
+      enabled_anaconda_modules: *ostree_installer_enabled_anaconda_modules
       default_menu: 0
     iso_config:
       <<: *default_iso_config
@@ -2084,7 +1789,7 @@ image_types:
       kernel_options:
     package_sets:
       installer:
-        - *anaconda_pkgset
+        - *anaconda_installer_pkgset
         - include:
             - "fedora-release-iot"
     platforms:
@@ -2147,6 +1852,7 @@ image_types:
             - "rng-tools"
             - "rdma-core"
             - "gnome-kiosk"
+            - "anaconda-webui"
           exclude:
             - "@dial-up"
             - "@input-methods"
@@ -2156,15 +1862,6 @@ image_types:
             - "gfs2-utils"
             - "reiserfs-utils"
             - "sdubby"
-          conditions:
-            "include anaconda webui in 43+":
-              when:
-                version_greater_or_equal: "43"
-              append:
-                # XXX: this was VERSION_RAWHIDE, if we need this again lets add
-                # "alias" to defs.DistroYAML
-                include:
-                  - "anaconda-webui"
     platforms:
       - *x86_64_installer_platform
       - *aarch64_installer_platform
@@ -2234,7 +1931,7 @@ image_types:
       os:
         - *minimal_raw_pkgset
       installer:
-        - *anaconda_pkgset
+        - *anaconda_installer_pkgset
     blueprint:
       supported_options:
         - "distro"
@@ -2362,31 +2059,12 @@ image_types:
       - arch: "x86_64"
     image_config:
       <<: *image_config_container
-      conditions:
-        "on f42 and below we use cloud-init instead of wsl-setup":
-          when:
-            version_less_than: "42"
-          shallow_merge:
-            wsl:
-              config:
-                boot_systemd: true
-            cloud_init:
-              - filename: "99_wsl.cfg"
-                config:
-                  datasource_list:
-                    - "WSL"
-                    - "None"
-                  network:
-                    config: "disabled"
-        # https://github.com/microsoft/WSL/issues/13207
-        "work around WSL not reading /etc/locale.conf":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            files:
-              - path: "/etc/default/locale"
-                data: |
-                  LANG=C.UTF-8
+      # Work around WSL ignoring /etc/locale.conf.
+      # https://github.com/microsoft/WSL/issues/13207
+      files:
+        - path: "/etc/default/locale"
+          data: |
+            LANG=C.UTF-8
     package_sets:
       os:
         - include:
@@ -2600,7 +2278,8 @@ image_types:
           when:
             arch: "riscv64"
           shallow_merge:
-            copy_dtbs: true
+            copy_dtbs_to_iso: true
+            copy_dtbs_to_esp: true
     iso_config:
       <<: *default_iso_config
       rootfs_type: "erofs"
@@ -2609,7 +2288,9 @@ image_types:
       locale: "en_US.UTF-8"
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
+        - include:
+            - fedora-release-identity-basic
     platforms:
       - *x86_64_installer_platform
       - *aarch64_installer_platform
@@ -2643,7 +2324,7 @@ image_types:
     name_aliases: []
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
         - include:
             - fedora-release-server
 
@@ -2725,19 +2406,7 @@ image_types:
     exports: ["qcow2"]
     image_config:
       <<: *cloud_base_image_config
-      conditions:
-        "f42 and below cloud init service names":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services
-        "f43 and above new cloud init service names":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services_f43plus
+      enabled_services: *cloud_init_services
     package_sets:
       os:
         - *cloud_core_pkgset
@@ -2761,19 +2430,7 @@ image_types:
     exports: ["xz"]
     image_config:
       <<: *cloud_base_image_config
-      conditions:
-        "f42 and below cloud init service names":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services
-        "f43 and above new cloud init service names":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services_f43plus
+      enabled_services: *cloud_init_services
     package_sets:
       os:
         - *cloud_core_pkgset
@@ -2789,19 +2446,7 @@ image_types:
     exports: ["vpc"]  # XXX Should be .vhd.xz
     image_config:
       <<: *cloud_base_image_config
-      conditions:
-        "f42 and below cloud init service names":
-          when:
-            version_less_than: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services
-        "f43 and above new cloud init service names":
-          when:
-            version_greater_or_equal: "43"
-          shallow_merge:
-            enabled_services:
-              *cloud_init_services_f43plus
+      enabled_services: *cloud_init_services
     package_sets:
       os:
         - *cloud_core_pkgset
@@ -2972,7 +2617,7 @@ image_types:
       ref: "{{.Distro.Name}}/{{.Distro.MajorVersion}}/{{.Arch}}/kinoite"
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
         - include:
             - "fedora-release-kinoite"
     installer_config:
@@ -3027,7 +2672,7 @@ image_types:
       ref: "{{.Distro.Name}}/{{.Distro.MajorVersion}}/{{.Arch}}/silverblue"
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
         - include:
             - "fedora-release-silverblue"
     installer_config:
@@ -3098,7 +2743,7 @@ image_types:
       ref: "{{.Distro.Name}}/{{.Distro.MajorVersion}}/{{.Arch}}/sericea"
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
         - include:
             - "fedora-release-sway-atomic"
 
@@ -3111,7 +2756,7 @@ image_types:
       ref: "{{.Distro.Name}}/{{.Distro.MajorVersion}}/{{.Arch}}/onyx"
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
         - include:
             - "fedora-release-budgie-atomic"
 
@@ -3124,7 +2769,7 @@ image_types:
       ref: "{{.Distro.Name}}/{{.Distro.MajorVersion}}/{{.Arch}}/cosmic-atomic"
     package_sets:
       installer:
-        - *network_installer_pkgset
+        - *anaconda_installer_pkgset
         - include:
             - "fedora-release-cosmic-atomic"
 
@@ -3158,3 +2803,36 @@ image_types:
     ostree:
       <<: *ostree_atomic
       ref: "{{.Distro.Name}}/{{.Distro.MajorVersion}}/{{.Arch}}/silverblue"
+
+  ### For integration testing purposes only
+
+  initramfs:
+    filename: "initrd.img"
+    mime_type: "application/octet-stream"
+    image_func: "initramfs"
+    compression: "zstd"
+    exports: ["initramfs"]
+    platforms:
+      - arch: "x86_64"
+    package_sets:
+      initramfs:
+        - include:
+            - "bash"
+            - "util-linux-core"
+            - "systemd"
+            - "systemd-udev"
+    image_config:
+      exclude_docs: true
+      install_langs: ["C.UTF-8"]
+      install_weak_deps: false
+      files:
+        - path: "/etc/initrd-release"
+          data: |
+            ID=fedora
+      symlinks:
+        - path: "/init"
+          target: "usr/lib/systemd/systemd"
+    blueprint:
+      supported_options:
+        - "customizations.directories"
+        - "customizations.files"

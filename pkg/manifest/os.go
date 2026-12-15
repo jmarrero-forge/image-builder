@@ -169,6 +169,9 @@ type OSCustomizations struct {
 	// directories defined here are always added at the end of the pipeline.
 	Directories []*fsnode.Directory
 
+	// Custom symbolic links to create after custom directories and files.
+	Symlinks []*fsnode.Symlink
+
 	// Custom files to create in the image. The stages for the files defined
 	// here are always added at the end of the pipeline.
 	Files []*fsnode.File
@@ -492,6 +495,11 @@ func (p *OS) getOSTreeCommits() []ostree.CommitSpec {
 	return []ostree.CommitSpec{*p.ostreeParentSpec}
 }
 
+// KernelVersion returns the kernel release resolved during manifest serialization.
+func (p *OS) KernelVersion() string {
+	return p.kernelVer
+}
+
 func (p *OS) getPackageSpecs() rpmmd.PackageList {
 	if p.depsolveResult == nil {
 		return nil
@@ -609,6 +617,22 @@ func (p *OS) serialize() (osbuild.Pipeline, error) {
 		return osbuild.Pipeline{}, err
 	}
 	pipeline.AddStages(rpmStages...)
+
+	if p.OSTreeRef != "" {
+		// Keep in-tree RPM queries consistent with the database location used
+		// during installation. Unlike a full rpm-ostree compose, compose
+		// postprocess does not write this macro for us.
+		// We need to write this file as `bootupd`'s generate-metadata subcommand
+		// performs some file ownership checks. `bootupd` 0.4.0 changed how these
+		// are done and while it previously checked multiple paths for the RPM database
+		// it now shells out to `rpm` instead, so `rpm` needs to be cofnigured.
+		pipeline.AddStage(osbuild.NewRPMMacrosStage(&osbuild.RPMMacrosStageOptions{
+			Filename: "/usr/lib/rpm/macros.d/macros.rpm-ostree",
+			Macros: osbuild.RPMMacros{
+				DBPath: baseRPMOptions.DBPath,
+			},
+		}))
+	}
 
 	for idx := range p.OSCustomizations.RPMMacros {
 		pipeline.AddStage(osbuild.NewRPMMacrosStage(&p.OSCustomizations.RPMMacros[idx]))
@@ -972,6 +996,7 @@ func (p *OS) serialize() (osbuild.Pipeline, error) {
 	if len(p.OSCustomizations.Files) > 0 {
 		p.addStagesForAllFilesAndInlineData(&pipeline, p.OSCustomizations.Files)
 	}
+	pipeline.AddStages(osbuild.GenSymlinkNodesStages(p.OSCustomizations.Symlinks)...)
 
 	enabledServices := []string{}
 	disabledServices := []string{}

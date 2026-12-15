@@ -888,6 +888,39 @@ image_types:
 	})
 }
 
+func TestImageConfigKernelModulesAndFirmware(t *testing.T) {
+	it := makeTestImageType(t, `
+image_types:
+  test_type:
+    image_config:
+      kernel_modules:
+        from: os
+      firmware:
+        from: firmware-source
+`)
+	cfg := it.ImageConfig(distro.ID{Name: "test-distro", MajorVersion: 1}, "x86_64")
+	require.NotNil(t, cfg.KernelModules)
+	assert.Equal(t, "os", cfg.KernelModules.From)
+	require.NotNil(t, cfg.Firmware)
+	assert.Equal(t, "firmware-source", cfg.Firmware.From)
+}
+
+func TestImageConfigSymlinks(t *testing.T) {
+	it := makeTestImageType(t, `
+image_types:
+  test_type:
+    image_config:
+      symlinks:
+        - path: /init
+          target: usr/lib/systemd/systemd
+`)
+	cfg := it.ImageConfig(distro.ID{Name: "test-distro", MajorVersion: 1}, "x86_64")
+	require.NotNil(t, cfg)
+	require.Len(t, cfg.Symlinks, 1)
+	assert.Equal(t, "/init", cfg.Symlinks[0].Path)
+	assert.Equal(t, "usr/lib/systemd/systemd", cfg.Symlinks[0].Target)
+}
+
 func TestDefsDistroImageConfigSystemdBoot(t *testing.T) {
 	fakeDistroYaml := `
 distros:
@@ -1250,16 +1283,16 @@ func TestImageTypeInstallerConfigMergeArch(t *testing.T) {
 var fakeDistrosYAML = `
 distros:
   - &fedora_rawhide
-    name: fedora-43
+    name: fedora-45
     preview: true
-    os_version: 43
-    release_version: 43
-    module_platform_id: platform:f43
+    os_version: 45
+    release_version: 45
+    module_platform_id: platform:f45
     product: "Fedora"
     defs_path: fedora
     iso_label_tmpl: "{{.Product}}-ISO"
     runner: &fedora_runner
-      name: org.osbuild.fedora43
+      name: org.osbuild.fedora45
       build_packages: ["glibc"]
     bootstrap_containers:
       x86_64: "registry.fedoraproject.org/fedora-toolbox:{{.MajorVersion}}"
@@ -1309,29 +1342,29 @@ func TestDistrosLoadingExact(t *testing.T) {
 	restore := defs.MockDataFS(baseDir)
 	defer restore()
 
-	dist, err := defs.NewDistroYAML("fedora-43")
+	dist, err := defs.NewDistroYAML("fedora-45")
 	require.NoError(t, err)
 	defs.ClearLoader(dist)
 	assert.Equal(t, dist, &defs.DistroYAML{
-		Name:             "fedora-43",
+		Name:             "fedora-45",
 		Preview:          true,
-		OsVersion:        "43",
-		ReleaseVersion:   "43",
-		ModulePlatformID: "platform:f43",
+		OsVersion:        "45",
+		ReleaseVersion:   "45",
+		ModulePlatformID: "platform:f45",
 		Product:          "Fedora",
 		DefsPath:         "fedora",
 		ISOLabelTmpl:     "{{.Product}}-ISO",
 		Runner: runner.RunnerConf{
-			Name:          "org.osbuild.fedora43",
+			Name:          "org.osbuild.fedora45",
 			BuildPackages: []string{"glibc"},
 		},
 		BootstrapContainers: map[arch.Arch]string{
-			arch.ARCH_X86_64: "registry.fedoraproject.org/fedora-toolbox:43",
+			arch.ARCH_X86_64: "registry.fedoraproject.org/fedora-toolbox:45",
 		},
 		OscapProfilesAllowList: []oscap.Profile{
 			oscap.Ospp,
 		},
-		ID: distro.ID{Name: "fedora", MajorVersion: 43, MinorVersion: -1},
+		ID: distro.ID{Name: "fedora", MajorVersion: 45, MinorVersion: -1},
 	})
 
 	dist, err = defs.NewDistroYAML("centos-10")
@@ -1858,11 +1891,11 @@ func TestLoaderNewDistroYAML(t *testing.T) {
 	baseDir := makeFakeDistrosYAML(t, fakeDistrosYAML, "")
 	loader := defs.LoaderForTest(baseDir)
 
-	dist, err := loader.NewDistroYAML("fedora-43")
+	dist, err := loader.NewDistroYAML("fedora-45")
 	require.NoError(t, err)
 	require.NotNil(t, dist)
-	assert.Equal(t, "fedora-43", dist.Name)
-	assert.Equal(t, distro.ID{Name: "fedora", MajorVersion: 43, MinorVersion: -1}, dist.ID)
+	assert.Equal(t, "fedora-45", dist.Name)
+	assert.Equal(t, distro.ID{Name: "fedora", MajorVersion: 45, MinorVersion: -1}, dist.ID)
 }
 
 func TestLoaderLoadDistroWithoutImageTypes(t *testing.T) {
@@ -2287,4 +2320,33 @@ func TestExportsWithExtrasFiles(t *testing.T) {
 
 	_, _, err = it.ExportsWithExtras([]string{"file:nonexistent"})
 	assert.EqualError(t, err, `unknown extra "file:nonexistent"`)
+}
+
+func TestImageConfigSymlinksConditions(t *testing.T) {
+	it := makeTestImageType(t, `
+image_types:
+  test_type:
+    image_config:
+      symlinks:
+        - path: /default
+          target: relative-target
+      conditions:
+        replacement:
+          when:
+            arch: aarch64
+          shallow_merge:
+            symlinks:
+              - path: /replacement
+                target: ../target
+        clear:
+          when:
+            arch: s390x
+          shallow_merge:
+            symlinks: []
+`)
+	id := distro.ID{Name: "test-distro", MajorVersion: 1}
+	assert.Equal(t, "/default", it.ImageConfig(id, "x86_64").Symlinks[0].Path)
+	assert.Equal(t, "/replacement", it.ImageConfig(id, "aarch64").Symlinks[0].Path)
+	assert.Empty(t, it.ImageConfig(id, "s390x").Symlinks)
+	assert.Equal(t, "/default", it.ImageConfig(id, "x86_64").Symlinks[0].Path)
 }

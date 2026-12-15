@@ -3,6 +3,7 @@ package defs
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"testing"
@@ -422,6 +423,176 @@ func TestNewBootc(t *testing.T) {
 			expectedError: "failed to initialize bootc distro: missing required info: OSInfo.OSRelease.ID, OSInfo.OSRelease.VersionID",
 		},
 
+		"rootfs-size-multiplier-fractional": {
+			info: &bootc.Info{
+				Imgref:        "example.com/containers/distro-bootc:version12",
+				ImageID:       "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				Arch:          "x86_64",
+				DefaultRootFs: "xfs",
+				Size:          100 * datasizes.MiB,
+				OSInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(1.5),
+				},
+			},
+			expectedDistro: &BootcDistro{
+				imgref:      "example.com/containers/distro-bootc:version12",
+				imageID:     "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				buildImgref: "example.com/containers/distro-bootc:version12",
+				sourceInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(1.5),
+				},
+				buildSourceInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(1.5),
+				},
+				id: distro.ID{
+					Name:         "bootc-aos",
+					MajorVersion: 5000,
+					MinorVersion: -1,
+				},
+				releasever:    "5000",
+				defaultFs:     "xfs",
+				rootfsMinSize: 150 * datasizes.MiB,
+				arches: map[string]distro.Arch{
+					"x86_64": &architecture{
+						arch: arch.ARCH_X86_64,
+					},
+				},
+			},
+		},
+
+		"rootfs-size-multiplier-zero": {
+			info: &bootc.Info{
+				Imgref:        "example.com/containers/distro-bootc:version12",
+				ImageID:       "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				Arch:          "x86_64",
+				DefaultRootFs: "xfs",
+				Size:          100 * datasizes.MiB,
+				OSInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(0.0),
+				},
+			},
+			expectedDistro: &BootcDistro{
+				imgref:      "example.com/containers/distro-bootc:version12",
+				imageID:     "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				buildImgref: "example.com/containers/distro-bootc:version12",
+				sourceInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(0.0),
+				},
+				buildSourceInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(0.0),
+				},
+				id: distro.ID{
+					Name:         "bootc-aos",
+					MajorVersion: 5000,
+					MinorVersion: -1,
+				},
+				releasever:    "5000",
+				defaultFs:     "xfs",
+				rootfsMinSize: 0,
+				arches: map[string]distro.Arch{
+					"x86_64": &architecture{
+						arch: arch.ARCH_X86_64,
+					},
+				},
+			},
+		},
+
+		"rootfs-size-multiplier-negative": {
+			info: &bootc.Info{
+				Imgref:        "example.com/containers/distro-bootc:version12",
+				ImageID:       "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				Arch:          "x86_64",
+				DefaultRootFs: "xfs",
+				Size:          100 * datasizes.MiB,
+				OSInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(-1.0),
+				},
+			},
+			expectedError: "failed to initialize bootc distro: rootfs_size_multiplier must be a non-negative, finite number, got -1",
+		},
+
+		"rootfs-size-multiplier-nan": {
+			info: &bootc.Info{
+				Imgref:        "example.com/containers/distro-bootc:version12",
+				ImageID:       "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				Arch:          "x86_64",
+				DefaultRootFs: "xfs",
+				Size:          100 * datasizes.MiB,
+				OSInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(math.NaN()),
+				},
+			},
+			expectedError: "failed to initialize bootc distro: rootfs_size_multiplier must be a non-negative, finite number, got NaN",
+		},
+
+		"rootfs-size-multiplier-positive-infinity": {
+			info: &bootc.Info{
+				Imgref:        "example.com/containers/distro-bootc:version12",
+				ImageID:       "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				Arch:          "x86_64",
+				DefaultRootFs: "xfs",
+				Size:          100 * datasizes.MiB,
+				OSInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(math.Inf(1)),
+				},
+			},
+			expectedError: "failed to initialize bootc distro: rootfs_size_multiplier must be a non-negative, finite number, got +Inf",
+		},
+
+		"rootfs-size-multiplier-overflow": {
+			info: &bootc.Info{
+				Imgref:        "example.com/containers/distro-bootc:version12",
+				ImageID:       "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+				Arch:          "x86_64",
+				DefaultRootFs: "xfs",
+				Size:          100 * datasizes.MiB,
+				OSInfo: &osinfo.Info{
+					OSRelease: osinfo.OSRelease{
+						ID:        "aos",
+						VersionID: "5000",
+					},
+					RootfsSizeMultiplier: common.ToPtr(1e30),
+				},
+			},
+			expectedError: "failed to initialize bootc distro: rootfs_size_multiplier 1e+30 is too large for container size 104857600",
+		},
+
 		"unknown-arch": {
 			info: &bootc.Info{
 				Imgref:        "example.com/containers/distro-bootc:version12",
@@ -462,11 +633,13 @@ func TestSetBuildContainer(t *testing.T) {
 	// base bootc container info to initialise the distro before setting the
 	// build container info
 	baseBootcInfo := &bootc.Info{
-		Imgref:        "example.com/containers/distro-bootc:version12",
-		ImageID:       "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
-		Arch:          "aarch64",
-		DefaultRootFs: "xfs",
-		Size:          100 * datasizes.MiB,
+		Imgref:           "example.com/containers/distro-bootc:version12",
+		ImageID:          "acf88e518194fac963a1b2e2e4110e38a4ce5fb3fceddd624fae8997d4566930",
+		Arch:             "aarch64",
+		DefaultRootFs:    "xfs",
+		Size:             100 * datasizes.MiB,
+		InstallVarMounts: true,
+		InstallDeferVar:  true,
 		OSInfo: &osinfo.Info{
 			OSRelease: osinfo.OSRelease{
 				ID:        "whatever",
@@ -480,6 +653,9 @@ func TestSetBuildContainer(t *testing.T) {
 		expectedImgref  string
 		expectedImageID string
 		expectedError   string
+		// the build container runs bootc install, not the base container
+		expectedInstallVarMounts bool
+		expectedInstallDeferVar  bool
 	}
 
 	testCases := map[string]testCase{
@@ -495,6 +671,28 @@ func TestSetBuildContainer(t *testing.T) {
 			},
 			expectedImgref:  "example.com/containers/distro-bootc:build42",
 			expectedImageID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		},
+
+		"var-mounts": {
+			buildInfo: &bootc.Info{
+				Imgref:           "example.com/containers/distro-bootc:build43",
+				Arch:             "arm64",
+				InstallVarMounts: true,
+			},
+			expectedImgref:           "example.com/containers/distro-bootc:build43",
+			expectedInstallVarMounts: true,
+		},
+
+		"var-mounts-defer-var": {
+			buildInfo: &bootc.Info{
+				Imgref:           "example.com/containers/distro-bootc:build44",
+				Arch:             "arm64",
+				InstallVarMounts: true,
+				InstallDeferVar:  true,
+			},
+			expectedImgref:           "example.com/containers/distro-bootc:build44",
+			expectedInstallVarMounts: true,
+			expectedInstallDeferVar:  true,
 		},
 
 		"noimgref": {
@@ -544,6 +742,8 @@ func TestSetBuildContainer(t *testing.T) {
 
 			require.Equal(tc.expectedImgref, bd.buildImgref)
 			require.Equal(tc.expectedImageID, bd.buildImageID)
+			require.Equal(tc.expectedInstallVarMounts, bd.installVarMounts)
+			require.Equal(tc.expectedInstallDeferVar, bd.installDeferVar)
 		})
 	}
 }
@@ -675,7 +875,7 @@ func TestBootcImageTypeBootModeFromContainerType(t *testing.T) {
 		{"android-aboot", bootc.ContainerTypeAboot, true, platform.BOOT_NONE},
 		{"efi-aboot", bootc.ContainerTypeAbootEFI, true, platform.BOOT_UEFI},
 	} {
-		for _, architecture := range []arch.Arch{arch.ARCH_X86_64, arch.ARCH_AARCH64} {
+		for _, architecture := range []arch.Arch{arch.ARCH_X86_64, arch.ARCH_AARCH64, arch.ARCH_RISCV64} {
 			t.Run(tc.name+"/"+architecture.String(), func(t *testing.T) {
 				imageType := NewTestBootcImageType(t, "raw")
 				imageType.arch.arch = architecture
@@ -683,7 +883,7 @@ func TestBootcImageTypeBootModeFromContainerType(t *testing.T) {
 				bd.containerType = tc.containerType
 				bd.unifiedKernel = tc.unifiedKernel
 				want := tc.want
-				if architecture == arch.ARCH_AARCH64 && tc.containerType == "vmlinuz" {
+				if (architecture == arch.ARCH_AARCH64 || architecture == arch.ARCH_RISCV64) && tc.containerType == "vmlinuz" {
 					want = platform.BOOT_UEFI
 				}
 				assert.Equal(t, want, imageType.BootMode())
@@ -1041,6 +1241,28 @@ func TestManifestGenerationBlueprintValidation(t *testing.T) {
 	}
 }
 
+func TestManifestGenerationTargetRef(t *testing.T) {
+	options := distro.ImageOptions{
+		Bootc: &distro.BootcImageOptions{
+			TargetRef: "quay.io/example/os:stable",
+		},
+	}
+
+	t.Run("qcow2", func(t *testing.T) {
+		imgType := NewTestBootcImageType(t, "qcow2")
+		_, _, err := imgType.Manifest(nil, options, nil, nil)
+		require.NoError(t, err)
+	})
+
+	for _, name := range []string{"anaconda-iso", "bootc-installer", "generic-iso", "ostree-iso", "pxe-tar-xz"} {
+		t.Run(name, func(t *testing.T) {
+			imgType := NewTestBootcImageType(t, name)
+			_, _, err := imgType.Manifest(nil, options, nil, nil)
+			require.EqualError(t, err, fmt.Sprintf("bootc target ref is not supported for image type %q", name))
+		})
+	}
+}
+
 func TestManifestGenerationBootloaderValidation(t *testing.T) {
 	config := getBootloaderConfig()
 	imageOptions := distro.ImageOptions{}
@@ -1059,6 +1281,73 @@ func TestManifestGenerationBootloaderValidation(t *testing.T) {
 		_, warnings, err := imgType.Manifest(config, imageOptions, nil, common.ToPtr(int64(0)))
 		assert.NoError(t, err)
 		assert.Empty(t, warnings)
+	})
+}
+
+func TestBootcInstallerKickstartContentsConflicts(t *testing.T) {
+	kickstartOnly := &blueprint.Blueprint{
+		Customizations: &blueprint.Customizations{
+			Installer: &blueprint.InstallerCustomization{
+				Kickstart: &blueprint.Kickstart{Contents: "%include /osbuild-base.ks\n"},
+			},
+		},
+	}
+
+	installerImgOptions := distro.ImageOptions{
+		Bootc: &distro.BootcImageOptions{
+			InstallerPayloadRef: "registry.example.com/payload:latest",
+		},
+	}
+
+	t.Run("bootc-installer/kickstart-only", func(t *testing.T) {
+		imgType := NewTestBootcImageType(t, "bootc-installer")
+		_, _, err := imgType.Manifest(kickstartOnly, installerImgOptions, nil, common.ToPtr(int64(0)))
+		assert.NoError(t, err)
+	})
+
+	t.Run("bootc-installer/kernel-append", func(t *testing.T) {
+		imgType := NewTestBootcImageType(t, "bootc-installer")
+		bp := &blueprint.Blueprint{
+			Customizations: &blueprint.Customizations{
+				Kernel: &blueprint.KernelCustomization{Append: "console=ttyS0"},
+				Installer: &blueprint.InstallerCustomization{
+					Kickstart: &blueprint.Kickstart{Contents: "%include /osbuild-base.ks\n"},
+				},
+			},
+		}
+		_, _, err := imgType.Manifest(bp, installerImgOptions, nil, common.ToPtr(int64(0)))
+		assert.EqualError(t, err,
+			`blueprint validation failed for image type "bootc-installer": customizations.installer.kickstart.contents cannot be used with customizations.kernel.append`)
+	})
+
+	t.Run("bootc-installer/user", func(t *testing.T) {
+		imgType := NewTestBootcImageType(t, "bootc-installer")
+		bp := &blueprint.Blueprint{
+			Customizations: &blueprint.Customizations{
+				User: []blueprint.UserCustomization{{Name: "alice"}},
+				Installer: &blueprint.InstallerCustomization{
+					Kickstart: &blueprint.Kickstart{Contents: "user alice\n"},
+				},
+			},
+		}
+		_, _, err := imgType.Manifest(bp, installerImgOptions, nil, common.ToPtr(int64(0)))
+		assert.EqualError(t, err,
+			`blueprint validation failed for image type "bootc-installer": customizations.installer.kickstart.contents cannot be used with customizations.user`)
+	})
+
+	t.Run("bootc-installer/group", func(t *testing.T) {
+		imgType := NewTestBootcImageType(t, "bootc-installer")
+		bp := &blueprint.Blueprint{
+			Customizations: &blueprint.Customizations{
+				Group: []blueprint.GroupCustomization{{Name: "wheel"}},
+				Installer: &blueprint.InstallerCustomization{
+					Kickstart: &blueprint.Kickstart{Contents: "%include /osbuild-base.ks\n"},
+				},
+			},
+		}
+		_, _, err := imgType.Manifest(bp, installerImgOptions, nil, common.ToPtr(int64(0)))
+		assert.EqualError(t, err,
+			`blueprint validation failed for image type "bootc-installer": customizations.installer.kickstart.contents cannot be used with customizations.group`)
 	})
 }
 

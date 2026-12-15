@@ -31,6 +31,9 @@ type RawBootcImage struct {
 	// container storage
 	PayloadContainers []container.SourceSpec
 
+	// TargetRef is the container reference recorded for future updates.
+	TargetRef string
+
 	// Source pipeline for files written to raw partitions
 	SourcePipeline string
 
@@ -43,6 +46,10 @@ type RawBootcImage struct {
 	UnifiedKernel bool
 	Aboot         bool
 	Bootloader    *string
+	// The installer's bootc initializes filesystems mounted at /var
+	InstallVarMounts bool
+	// The installer's bootc can skip seeding /var (--defer-var)
+	InstallDeferVar bool
 
 	// customizations go here because there is no intermediate
 	// tree, with `bootc install to-filesystem` we can only work
@@ -147,6 +154,40 @@ func buildHomedirPaths(users []users.User) []osbuild.MkdirStagePath {
 	}
 }
 
+// hasPostInstallStages returns whether the installed deployment gets the
+// stages that customize it, which also configure how its filesystems are
+// mounted (filesystemConfigStages). UKI and aboot images don't get them.
+func (p *RawBootcImage) hasPostInstallStages() bool {
+	return !p.UnifiedKernel && !p.Aboot
+}
+
+// composefs returns whether the image is installed with bootc's composefs
+// backend, as far as it is known here.
+func (p *RawBootcImage) composefs() bool {
+	return p.UnifiedKernel || p.Aboot
+}
+
+// mountsVarAtBoot returns whether the filesystems at /var and below are
+// mounted over the deployment's /var at boot by what the post-install
+// stages configure: only then can bootc leave its own /var unseeded
+// (--defer-var). That takes an fstab entry, or a mount unit on ostree. On
+// composefs, bootc's initramfs bind-mounts its state directory over /var
+// unless fstab has an entry for /var, which a mount unit doesn't count as,
+// so the empty state directory would hide the filled filesystem.
+func (p *RawBootcImage) mountsVarAtBoot() bool {
+	if !p.hasPostInstallStages() {
+		return false
+	}
+	switch p.DiskCustomizations.MountConfiguration {
+	case osbuild.MOUNT_CONFIGURATION_FSTAB:
+		return true
+	case osbuild.MOUNT_CONFIGURATION_UNITS:
+		return !p.composefs()
+	default:
+		return false
+	}
+}
+
 func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	pipeline, err := p.Base.serialize()
 	if err != nil {
@@ -187,13 +228,15 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 		opts.Kargs = p.OSCustomizations.KernelOptionsAppend
 	}
 	// Unified implies that the composefs backend must be used
-	if p.UnifiedKernel || p.Aboot {
+	if p.composefs() {
 		opts.ComposeFS = common.ToPtr(true)
 	}
 	if p.Bootloader != nil {
 		opts.Bootloader = *p.Bootloader
 	}
-	if len(p.containers) > 0 {
+	if p.TargetRef != "" {
+		opts.TargetImgref = p.TargetRef
+	} else if len(p.containers) > 0 {
 		opts.TargetImgref = p.containers[0].Name
 	}
 	inputs := osbuild.ContainerDeployInputs{
@@ -204,7 +247,10 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	if err != nil {
 		return osbuild.Pipeline{}, err
 	}
-	st, err := osbuild.NewBootcInstallToFilesystemStage(opts, inputs, devices, mounts, installPlatform)
+	st, err := osbuild.NewBootcInstallToFilesystemStage(opts, inputs, devices, mounts, installPlatform, osbuild.BootcInstallVarMounts{
+		Initialize: p.InstallVarMounts,
+		Defer:      p.InstallDeferVar && p.mountsVarAtBoot(),
+	})
 	if err != nil {
 		return osbuild.Pipeline{}, err
 	}
@@ -214,7 +260,7 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 		pipeline.AddStage(stage)
 	}
 
-	if !p.UnifiedKernel && !p.Aboot {
+	if p.hasPostInstallStages() {
 		// all our customizations work directly on the mounted deployment
 		// root from the image so generate the devices/mounts for all
 		devices, mounts, err = osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
@@ -222,8 +268,7 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 			return osbuild.Pipeline{}, fmt.Errorf("gen devices stage failed %w", err)
 		}
 
-		mounts = append(mounts, *osbuild.NewOSTreeDeploymentMountDefault("ostree.deployment", osbuild.OSTreeMountSourceMount))
-		mounts = append(mounts, *osbuild.NewBindMount("bind-ostree-deployment-to-tree", "mount://", "tree://"))
+		mounts = deploymentMounts(mounts)
 
 		// Install the container payloads into the default container storage
 		// The first entry in containerSpecs is the image's root container, any additional ones
@@ -361,6 +406,12 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 			postStages = append(postStages, stages...)
 		}
 
+		for _, stage := range osbuild.GenSymlinkNodesStages(p.OSCustomizations.Symlinks) {
+			stage.Mounts = mounts
+			stage.Devices = devices
+			postStages = append(postStages, stage)
+		}
+
 		// The ignition stamp must be created after bootc install, otherwise bootc will error out
 		// because the boot partition is not empty.
 		// That's why we have to pass `mount://boot/` and can't write to `tree://boot/`.
@@ -396,7 +447,7 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 		if grub2dCfg := osbuild.NewGrub2DConfigFromGrub2Config(p.OSCustomizations.Grub2Config); grub2dCfg != nil {
 			grub2dOpts := &osbuild.Grub2DStageOptions{
 				Config: grub2dCfg,
-				Path:   "tree:///boot/grub2/console.cfg",
+				Path:   "mount://boot/grub2/console.cfg",
 			}
 			grub2dStage := osbuild.NewGrub2DStage(grub2dOpts)
 			grub2dStage.Devices, grub2dStage.Mounts, err = osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
@@ -412,7 +463,15 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 		// then per the selinux policy
 		if p.OSCustomizations.SELinux != "" {
 			if len(postStages) > 0 {
-				for _, changedFile := range []string{"/etc", "/var"} {
+				// setfiles does not descend into other mounts, so relabel
+				// filesystems mounted below /var separately.
+				changedFiles := []string{"/etc", "/var"}
+				for _, m := range mounts {
+					if osbuild.IsVarMountpoint(m.Target) {
+						changedFiles = append(changedFiles, m.Target)
+					}
+				}
+				for _, changedFile := range changedFiles {
 					opts := &osbuild.SELinuxStageOptions{
 						Target:       "tree://" + changedFile,
 						FileContexts: fmt.Sprintf("etc/selinux/%s/contexts/files/file_contexts", p.OSCustomizations.SELinux),
@@ -428,6 +487,25 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	}
 
 	return pipeline, nil
+}
+
+// deploymentMounts returns the mounts presenting the ostree deployment as the
+// tree. The deployment's /var is a bind mount of the stateroot's var, which
+// hides filesystems mounted on the physical root's /var. Mount those on top of
+// the deployment instead, so that customizations written to /var (e.g. home
+// directories) end up on the filesystems that are mounted at boot.
+func deploymentMounts(diskMounts []osbuild.Mount) []osbuild.Mount {
+	var mounts, varMounts []osbuild.Mount
+	for _, m := range diskMounts {
+		if osbuild.IsVarMountpoint(m.Target) {
+			varMounts = append(varMounts, m)
+		} else {
+			mounts = append(mounts, m)
+		}
+	}
+	mounts = append(mounts, *osbuild.NewOSTreeDeploymentMountDefault("ostree.deployment", osbuild.OSTreeMountSourceMount))
+	mounts = append(mounts, varMounts...)
+	return append(mounts, *osbuild.NewBindMount("bind-ostree-deployment-to-tree", "mount://", "tree://"))
 }
 
 // genMountpointSELinuxStages creates stages that label the root and /boot
