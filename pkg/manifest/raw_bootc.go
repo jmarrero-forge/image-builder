@@ -48,6 +48,8 @@ type RawBootcImage struct {
 	Bootloader    *string
 	// The installer's bootc initializes filesystems mounted at /var
 	InstallVarMounts bool
+	// The installer's bootc can skip seeding /var (--defer-var)
+	InstallDeferVar bool
 
 	// customizations go here because there is no intermediate
 	// tree, with `bootc install to-filesystem` we can only work
@@ -152,6 +154,40 @@ func buildHomedirPaths(users []users.User) []osbuild.MkdirStagePath {
 	}
 }
 
+// hasPostInstallStages returns whether the installed deployment gets the
+// stages that customize it, which also configure how its filesystems are
+// mounted (filesystemConfigStages). UKI and aboot images don't get them.
+func (p *RawBootcImage) hasPostInstallStages() bool {
+	return !p.UnifiedKernel && !p.Aboot
+}
+
+// composefs returns whether the image is installed with bootc's composefs
+// backend, as far as it is known here.
+func (p *RawBootcImage) composefs() bool {
+	return p.UnifiedKernel || p.Aboot
+}
+
+// mountsVarAtBoot returns whether the filesystems at /var and below are
+// mounted over the deployment's /var at boot by what the post-install
+// stages configure: only then can bootc leave its own /var unseeded
+// (--defer-var). That takes an fstab entry, or a mount unit on ostree. On
+// composefs, bootc's initramfs bind-mounts its state directory over /var
+// unless fstab has an entry for /var, which a mount unit doesn't count as,
+// so the empty state directory would hide the filled filesystem.
+func (p *RawBootcImage) mountsVarAtBoot() bool {
+	if !p.hasPostInstallStages() {
+		return false
+	}
+	switch p.DiskCustomizations.MountConfiguration {
+	case osbuild.MOUNT_CONFIGURATION_FSTAB:
+		return true
+	case osbuild.MOUNT_CONFIGURATION_UNITS:
+		return !p.composefs()
+	default:
+		return false
+	}
+}
+
 func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	pipeline, err := p.Base.serialize()
 	if err != nil {
@@ -192,7 +228,7 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 		opts.Kargs = p.OSCustomizations.KernelOptionsAppend
 	}
 	// Unified implies that the composefs backend must be used
-	if p.UnifiedKernel || p.Aboot {
+	if p.composefs() {
 		opts.ComposeFS = common.ToPtr(true)
 	}
 	if p.Bootloader != nil {
@@ -211,7 +247,10 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	if err != nil {
 		return osbuild.Pipeline{}, err
 	}
-	st, err := osbuild.NewBootcInstallToFilesystemStage(opts, inputs, devices, mounts, installPlatform, p.InstallVarMounts)
+	st, err := osbuild.NewBootcInstallToFilesystemStage(opts, inputs, devices, mounts, installPlatform, osbuild.BootcInstallVarMounts{
+		Initialize: p.InstallVarMounts,
+		Defer:      p.InstallDeferVar && p.mountsVarAtBoot(),
+	})
 	if err != nil {
 		return osbuild.Pipeline{}, err
 	}
@@ -221,7 +260,7 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 		pipeline.AddStage(stage)
 	}
 
-	if !p.UnifiedKernel && !p.Aboot {
+	if p.hasPostInstallStages() {
 		// all our customizations work directly on the mounted deployment
 		// root from the image so generate the devices/mounts for all
 		devices, mounts, err = osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
