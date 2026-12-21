@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"text/template"
@@ -23,10 +25,12 @@ import (
 	"github.com/osbuild/image-builder/pkg/cloud"
 	"github.com/osbuild/image-builder/pkg/customizations/subscription"
 	"github.com/osbuild/image-builder/pkg/datasizes"
+	"github.com/osbuild/image-builder/pkg/disk/partition"
 	"github.com/osbuild/image-builder/pkg/distro"
 	"github.com/osbuild/image-builder/pkg/distro/defs"
 	"github.com/osbuild/image-builder/pkg/imagefilter"
 	"github.com/osbuild/image-builder/pkg/manifestgen"
+	"github.com/osbuild/image-builder/pkg/olog"
 	"github.com/osbuild/image-builder/pkg/osbuild"
 	"github.com/osbuild/image-builder/pkg/ostree"
 	"github.com/osbuild/image-builder/pkg/progress"
@@ -359,7 +363,7 @@ type cmdManifestWrapperOptions struct {
 var manifestgenDepsolver manifestgen.DepsolveFunc
 var manifestgenContainerResolver manifestgen.ContainerResolverFunc
 
-func getImage(cmd *cobra.Command, args []string) (*imagefilter.Result, error) {
+func getImage(cmd *cobra.Command, imageType string) (*imagefilter.Result, error) {
 	repoDir, err := cmd.Flags().GetString("force-repo-dir")
 	if err != nil {
 		return nil, err
@@ -394,6 +398,13 @@ func getImage(cmd *cobra.Command, args []string) (*imagefilter.Result, error) {
 	if bootcRef != "" && distroStr != "" {
 		return nil, fmt.Errorf("cannot use --distro with --bootc-ref")
 	}
+	bootcTargetRef, err := cmd.Flags().GetString("bootc-target-ref")
+	if err != nil {
+		return nil, err
+	}
+	if bootcTargetRef != "" && bootcRef == "" {
+		return nil, fmt.Errorf("cannot use --bootc-target-ref without --bootc-ref")
+	}
 	bootcVariant, err := cmd.Flags().GetString("bootc-variant")
 	if err != nil {
 		return nil, err
@@ -406,7 +417,6 @@ func getImage(cmd *cobra.Command, args []string) (*imagefilter.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	imgTypeStr := args[0]
 
 	if bootcVariant != "" && bootcRef == "" {
 		return nil, fmt.Errorf("cannot use --bootc-variant without --bootc-ref")
@@ -417,8 +427,8 @@ func getImage(cmd *cobra.Command, args []string) (*imagefilter.Result, error) {
 		// The behavior of anaconda-iso without special mTLS setup is different
 		// from bib so instead of introducing subtle incompatibilities just error
 		// here
-		if imgTypeStr == "anaconda-iso" || imgTypeStr == "iso" {
-			return nil, fmt.Errorf(`image type bootc %q is not supported with image-builder, please consider switching to "bootc-installer" or use bootc-image-builder`, imgTypeStr)
+		if imageType == "anaconda-iso" || imageType == "iso" {
+			return nil, fmt.Errorf(`image type bootc %q is not supported with image-builder, please consider switching to "bootc-installer" or use bootc-image-builder`, imageType)
 		}
 		bootcInfo, err := bootc.ResolveBootcInfo(bootcRef, bootcVariant)
 		if err != nil {
@@ -465,7 +475,7 @@ func getImage(cmd *cobra.Command, args []string) (*imagefilter.Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		imgType, err := archi.GetImageType(imgTypeStr)
+		imgType, err := archi.GetImageType(imageType)
 		if err != nil {
 			return nil, err
 		}
@@ -493,7 +503,7 @@ func getImage(cmd *cobra.Command, args []string) (*imagefilter.Result, error) {
 			ForceRepos:   forceRepos,
 			ForceDefsDir: forceDefsDir,
 		}
-		img, err = getOneImage(distroStr, imgTypeStr, archStr, repoOpts)
+		img, err = getOneImage(distroStr, imageType, archStr, repoOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -526,62 +536,62 @@ func resolveExtras(patterns []string, available []string) ([]string, error) {
 	return resolved, nil
 }
 
-func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []string, img *imagefilter.Result, wd io.Writer, wrapperOpts *cmdManifestWrapperOptions) ([]byte, error) {
+func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []string, img *imagefilter.Result, wd io.Writer, wrapperOpts *cmdManifestWrapperOptions) (manifestgen.Result, error) {
 	if wrapperOpts == nil {
 		wrapperOpts = &cmdManifestWrapperOptions{}
 	}
 	repoDir, err := cmd.Flags().GetString("force-repo-dir")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	rpmmdCacheDir, err := cmd.Flags().GetString("rpmmd-cache")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	extraRepos, err := cmd.Flags().GetStringArray("extra-repo")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	forceRepos, err := cmd.Flags().GetStringArray("force-repo")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	distroStr, err := cmd.Flags().GetString("distro")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	withSBOM, err := cmd.Flags().GetBool("with-sbom")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	withRPMList, err := cmd.Flags().GetBool("with-rpmlist")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	ignoreWarnings, err := cmd.Flags().GetBool("ignore-warnings")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	outputDir, err := cmd.Flags().GetString("output-dir")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	ostreeImgOpts, err := ostreeImageOptions(cmd)
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	useLibrepo, err := cmd.Flags().GetBool("use-librepo")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	bootcRemote, err := cmd.Flags().GetBool("bootc-pull-container")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	var imageSize datasizes.Size
 	err = cmd.Flags().GetText("image-size", &imageSize)
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 
 	var preview *bool
@@ -592,7 +602,7 @@ func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []stri
 	if cmd.Flags().Lookup("preview").Changed {
 		value, err := cmd.Flags().GetBool("preview")
 		if err != nil {
-			return nil, err
+			return manifestgen.Result{}, err
 		}
 		preview = &value
 	}
@@ -602,34 +612,38 @@ func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []stri
 	}
 	blueprintPath, err := cmd.Flags().GetString("blueprint")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	var customSeed *int64
 	if cmd.Flags().Changed("seed") {
 		seedFlagVal, err := cmd.Flags().GetInt64("seed")
 		if err != nil {
-			return nil, err
+			return manifestgen.Result{}, err
 		}
 		customSeed = &seedFlagVal
 	}
 	subscription, err := subscriptionImageOptions(cmd)
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	bootcRef, err := cmd.Flags().GetString("bootc-ref")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	if bootcRef != "" && distroStr != "" {
-		return nil, fmt.Errorf("cannot use --distro with --bootc-ref")
+		return manifestgen.Result{}, fmt.Errorf("cannot use --distro with --bootc-ref")
+	}
+	bootcTargetRef, err := cmd.Flags().GetString("bootc-target-ref")
+	if err != nil {
+		return manifestgen.Result{}, err
 	}
 	bootcInstallerPayloadRef, err := cmd.Flags().GetString("bootc-installer-payload-ref")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	bootcOmitDefaultKernelArgs, err := cmd.Flags().GetBool("bootc-no-default-kernel-args")
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 
 	// no error check here as this is (deliberately) not defined on
@@ -639,7 +653,11 @@ func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []stri
 
 	bp, err := blueprintload.Load(blueprintPath)
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
+	}
+	partitioningMode, err := bp.Customizations.GetPartitioningMode()
+	if err != nil {
+		return manifestgen.Result{}, err
 	}
 	if bootcRef == "" {
 		distroStr = img.ImgType.Arch().Distro().Name()
@@ -671,26 +689,35 @@ func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []stri
 
 	repos, err := newRepoRegistry(repoDir, extraRepos)
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
+
+	imgBasename, err := basenameFor(img, outputFilename)
+	if err != nil {
+		return manifestgen.Result{}, err
+	}
+
+	imgOutputDir, err := resolveOutputDir(outputDir, img)
+	if err != nil {
+		return manifestgen.Result{}, err
+	}
+
 	if withSBOM {
-		sbomDir, err := resolveOutputDir(outputDir, img)
-		if err != nil {
-			return nil, err
-		}
-		sbomBasename, err := basenameFor(img, outputFilename)
-		if err != nil {
-			return nil, err
-		}
-		mgOptions.SBOMWriter = func(filename string, content io.Reader, docType sbom.StandardType) error {
-			filename = fmt.Sprintf("%s.%s", sbomBasename, strings.SplitN(filename, ".", 2)[1])
-			return fileWriter(sbomDir, filename, content)
+		mgOptions.SBOM = &manifestgen.SBOMOptions{
+			Creator: sbom.Creator{
+				Tool: sbom.ToolInfo{Name: "image-builder", Version: version},
+			},
 		}
 	}
+
+	if withRPMList {
+		mgOptions.RPMListWriter = initRPMListWriter(imgBasename, imgOutputDir)
+	}
+
 	if len(forceRepos) > 0 {
 		forcedRepos, err := parseRepoURLs(forceRepos, "forced")
 		if err != nil {
-			return nil, err
+			return manifestgen.Result{}, err
 		}
 		mgOptions.OverrideRepos = forcedRepos
 	}
@@ -698,32 +725,19 @@ func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []stri
 		mgOptions.WarningsOutput = os.Stderr
 	}
 
-	if withRPMList {
-		rpmDir, err := resolveOutputDir(outputDir, img)
-		if err != nil {
-			return nil, err
-		}
-		rpmBasename, err := basenameFor(img, outputFilename)
-		if err != nil {
-			return nil, err
-		}
-		mgOptions.RPMListWriter = func(filename string, content io.Reader) error {
-			filename = fmt.Sprintf("%s.%s", rpmBasename, filename)
-			return fileWriter(rpmDir, filename, content)
-		}
-	}
-
 	mg, err := manifestgen.New(repos, &mgOptions)
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 
 	imgOpts := &distro.ImageOptions{
-		Facts:        &facts.ImageOptions{APIType: facts.IBCLI_APITYPE},
-		OSTree:       ostreeImgOpts,
-		Subscription: subscription,
-		Size:         imageSize.Uint64(),
+		Facts:            &facts.ImageOptions{APIType: facts.IBCLI_APITYPE},
+		OSTree:           ostreeImgOpts,
+		Subscription:     subscription,
+		Size:             imageSize.Uint64(),
+		PartitioningMode: partition.PartitioningMode(partitioningMode),
 		Bootc: &distro.BootcImageOptions{
+			TargetRef:                bootcTargetRef,
 			InstallerPayloadRef:      bootcInstallerPayloadRef,
 			OmitDefaultKernelArgs:    bootcOmitDefaultKernelArgs,
 			UseRemoteContainerSource: bootcRemote,
@@ -731,16 +745,17 @@ func generateManifest(pbar progress.ProgressBar, cmd *cobra.Command, args []stri
 		Preview: preview,
 	}
 
-	mf, err := mg.Generate(bp, img.ImgType, imgOpts)
+	result, err := mg.Generate(bp, img.ImgType, imgOpts)
 	if err != nil {
-		return nil, err
+		return manifestgen.Result{}, err
 	}
 	var pretty bytes.Buffer
-	if err := json.Indent(&pretty, []byte(mf), "", "    "); err != nil {
-		return nil, err
+	if err := json.Indent(&pretty, result.Manifest, "", "    "); err != nil {
+		return manifestgen.Result{}, err
 	}
 
-	return append(pretty.Bytes(), '\n'), nil
+	result.Manifest = append(pretty.Bytes(), '\n')
+	return result, nil
 }
 
 func cmdManifest(cmd *cobra.Command, args []string) error {
@@ -748,18 +763,25 @@ func cmdManifest(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	img, err := getImage(cmd, args)
+	img, err := getImage(cmd, args[0])
 	if err != nil {
 		return err
 	}
 	opts := &cmdManifestWrapperOptions{
 		useBootstrapIfNeeded: true,
 	}
-	mf, err := generateManifest(pbar, cmd, args, img, io.Discard, opts)
+	result, err := generateManifest(pbar, cmd, args, img, io.Discard, opts)
 	if err != nil {
 		return err
 	}
-	_, err = osStdout.Write(mf)
+	outputDir, err := cmd.Flags().GetString("output-dir")
+	if err != nil {
+		return err
+	}
+	if err := writeSBOMsForImage(outputDir, img, "", result.SBOMs); err != nil {
+		return err
+	}
+	_, err = osStdout.Write(result.Manifest)
 	return err
 }
 
@@ -784,7 +806,7 @@ func cmdBuild(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	outputDir, err := cmd.Flags().GetString("output-dir")
+	rawOutputDir, err := cmd.Flags().GetString("output-dir")
 	if err != nil {
 		return err
 	}
@@ -833,7 +855,7 @@ func cmdBuild(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	img, err := getImage(cmd, args)
+	img, err := getImage(cmd, args[0])
 	if err != nil {
 		return err
 	}
@@ -842,7 +864,7 @@ func cmdBuild(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	// Ensure the output directory exists before (file) progress starts.
-	outputDir, err = resolveOutputDir(outputDir, img)
+	outputDir, err := resolveOutputDir(rawOutputDir, img)
 	if err != nil {
 		return err
 	}
@@ -878,7 +900,7 @@ func cmdBuild(cmd *cobra.Command, args []string) error {
 
 	// We discard any warnings from the depsolver until we figure out a better
 	// idea (likely in manifestgen)
-	mf, err := generateManifest(pbar, cmd, args, img, io.Discard, opts)
+	result, err := generateManifest(pbar, cmd, args, img, io.Discard, opts)
 	if err != nil {
 		return err
 	}
@@ -914,13 +936,16 @@ func cmdBuild(cmd *cobra.Command, args []string) error {
 		buildOpts.InVm = []string{"image"}
 	}
 	pbar.SetPulseMsgf("Image building step")
-	outputPaths, err := buildImage(pbar, img, mf, buildOpts)
+	outputPaths, err := buildImage(pbar, img, result.Manifest, buildOpts)
 	if err != nil {
 		return err
 	}
 	pbar.Stop()
 	for _, p := range outputPaths {
 		fmt.Fprintf(osStdout, "Image build successful: %s\n", p)
+	}
+	if err := writeSBOMsForImage(rawOutputDir, img, outputBasename, result.SBOMs); err != nil {
+		return err
 	}
 	imagePath := outputPaths[0]
 
@@ -998,12 +1023,233 @@ func cmdDescribeImg(cmd *cobra.Command, args []string) error {
 	return describeImage(res, osStdout)
 }
 
-func cmdPrefetch(cmd *cobra.Command, args []string) error {
-	manifestPath := args[0]
+// Returns nil if we can write to the given directory.
+// The path must exist and be a directory.
+func checkPathRW(path string) error {
+	if pathstat, err := os.Stat(path); err != nil { // return on any error, not just not-exist
+		return err
+	} else if !pathstat.IsDir() {
+		return fmt.Errorf("%q already exists and is not a directory", path)
+	}
 
-	cacheDir, err := cmd.Flags().GetString("cache")
+	checkfilepath := filepath.Join(path, ".image-builder-write-check")
+	checkfile, err := os.Create(checkfilepath)
 	if err != nil {
 		return err
+	}
+	defer func() {
+		if err := checkfile.Close(); err != nil {
+			olog.Printf("error closing write-check file %q: %s", checkfilepath, err)
+		}
+		if err := os.Remove(checkfilepath); err != nil {
+			olog.Printf("error deleting write-check file %q: %s", checkfilepath, err)
+		}
+	}()
+
+	return nil
+}
+
+type taskInfo struct {
+	// Names of pipelines to export when building along with the desired file
+	// or directory name for the artifact of each pipeline
+	Exports map[string]string `json:"exports"`
+
+	// Template for the names of output artifacts (image, extras, buildlog,
+	// metrics, etc)
+	OutputBasename string `json:"basename"`
+
+	// Write the log output from the build to a file
+	Buildlog bool `json:"buildlog"`
+
+	// SBOMs identifies the saved SBOMs to write after building the image.
+	SBOMs []sbomRef `json:"sboms,omitempty"`
+
+	// Print timing information at the end of the build
+	Metrics bool `json:"metrics"`
+
+	// Run the osbuild pipeline in a virtual machine
+	InVM bool `json:"invm"`
+
+	// The version of Image Builder that created the task
+	ImageBuilderVersion string `json:"image_builder_version"`
+
+	// The VCS revision of Image Builder that created the task
+	ImageBuilderCommit string `json:"image_builder_commit"`
+}
+
+func resolveTaskManifestName(outputdir, basename string) string {
+	filename := fmt.Sprintf("%s.manifest.json", basename)
+	return filepath.Join(outputdir, filename)
+}
+
+func cmdTaskInit(cmd *cobra.Command, args []string) error {
+	workdir := args[0]
+	// create the working directory immediately
+	if err := os.MkdirAll(workdir, 0o770); err != nil {
+		return fmt.Errorf("failed creating working directory %q: %w", workdir, err)
+	}
+
+	// but error out if it's not writeable
+	if err := checkPathRW(workdir); err != nil {
+		return fmt.Errorf("read-write check on %q failed: %w", workdir, err)
+	}
+
+	imgType, err := cmd.Flags().GetString("image-type")
+	if err != nil {
+		return err
+	}
+
+	img, err := getImage(cmd, imgType)
+	if err != nil {
+		return err
+	}
+	opts := &cmdManifestWrapperOptions{
+		// NOTE: The multi-step build feature is intended for build systems
+		// that need to separate actions which require network access
+		// (depsolving, downloading) from actions that should be isolated
+		// (building). Only the build step needs to run on a host with the same
+		// architecture as the target image. The init and fetch steps can be
+		// run on any architecture. We shouldn't assume that the build will be
+		// run on the same architecture as the manifest generation. We disable
+		// the cross-architecture bootstrapping here for this reason. This
+		// means that cross-architecture builds with a bootstrap buildroot
+		// isn't supported when using tasks, but since it's an experimental
+		// feature, this is preferable.
+		// If we want to add support for this in the future, we will need a new
+		// way (a separate CLI option perhaps) for the user to enable it.
+		useBootstrapIfNeeded: false,
+	}
+	pbar, err := progress.New("", progress.ProgressConfig{})
+	if err != nil {
+		return err
+	}
+
+	// This is ugly and wrong but the generateManifest() function reads cmd
+	// flags directly. Until we refactor these functions to not rely on cobra
+	// data structures, this is how we need to do it.
+	if err := cmd.Flags().Set("output-dir", workdir); err != nil {
+		return fmt.Errorf("failed to set output directory for manifest generator: %w", err)
+	}
+
+	// Same as above: It reads the first element of the third argument
+	// (args[0]) to get the image type name.
+	result, err := generateManifest(pbar, cmd, []string{imgType}, img, io.Discard, opts)
+	if err != nil {
+		return err
+	}
+	savedSBOMs, err := writeTaskSBOMs(workdir, result.SBOMs)
+	if err != nil {
+		return err
+	}
+
+	withExtraPatterns, err := cmd.Flags().GetStringArray("with-extra")
+	if err != nil {
+		return err
+	}
+	extraExports, err := resolveExtras(withExtraPatterns, img.ImgType.Extras())
+	if err != nil {
+		return err
+	}
+
+	userBasename, err := cmd.Flags().GetString("output-name")
+	if err != nil {
+		return err
+	}
+
+	writeBuildlog, err := cmd.Flags().GetBool("with-buildlog")
+	if err != nil {
+		return err
+	}
+
+	writeMetrics, err := cmd.Flags().GetBool("with-metrics")
+	if err != nil {
+		return err
+	}
+
+	invm, err := cmd.Flags().GetBool("in-vm")
+	if err != nil {
+		return err
+	}
+
+	imgBasename, err := basenameFor(img, userBasename)
+	if err != nil {
+		return err
+	}
+
+	exports := slices.Clone(img.ImgType.Exports())
+
+	var extraRefs map[string]distro.ExtraRef
+	if len(extraExports) > 0 {
+		var err error
+		exports, extraRefs, err = img.ImgType.ExportsWithExtras(extraExports)
+		if err != nil {
+			return err
+		}
+	}
+
+	exportFilenames, err := resolveExportFilenames(img, exports, userBasename, imgBasename, extraRefs)
+	if err != nil {
+		return err
+	}
+
+	ibVersion := readVersionInfo().ImageBuilder
+
+	taskInfoPath := filepath.Join(workdir, "task.json")
+	ti := taskInfo{
+		Exports:             exportFilenames,
+		OutputBasename:      imgBasename,
+		Buildlog:            writeBuildlog,
+		SBOMs:               savedSBOMs,
+		Metrics:             writeMetrics,
+		InVM:                invm,
+		ImageBuilderVersion: ibVersion.Version,
+		ImageBuilderCommit:  ibVersion.Commit,
+	}
+	tijson, err := json.Marshal(ti)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(taskInfoPath, tijson, 0o600); err != nil {
+		return err
+	}
+
+	manifestPath := resolveTaskManifestName(workdir, imgBasename)
+	if err := os.WriteFile(manifestPath, result.Manifest, 0o600); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func cmdTaskPrefetch(cmd *cobra.Command, args []string) error {
+	workdir := args[0]
+
+	task, err := readTaskInfo(workdir)
+	if err != nil {
+		return err
+	}
+	if err := checkTaskVersion(task); err != nil {
+		return fmt.Errorf("incompatible task version: %w", err)
+	}
+
+	manifestPath := resolveTaskManifestName(workdir, task.OutputBasename)
+
+	// Fail early if the manifest isn't readable.
+	mf, err := os.ReadFile(manifestPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		parentCmd := cmd.Parent()
+		return fmt.Errorf("manifest not found in %q: see '%s init --help'", manifestPath, parentCmd.CommandPath())
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read manifest at %q: %w", manifestPath, err)
+	}
+
+	cachedir := filepath.Join(workdir, "cache")
+
+	// Fail early if the cache directory is not writable, instead of
+	// waiting for osbuild to fail after slow manifest generation.
+	if err := os.MkdirAll(cachedir, 0o755); err != nil {
+		return fmt.Errorf("cannot create cache directory %q: %w", cachedir, err)
 	}
 
 	// NOTE: we can't support the 'progress' option here yet because that also
@@ -1044,22 +1290,136 @@ func cmdPrefetch(cmd *cobra.Command, args []string) error {
 	}()
 
 	pbar.SetPulseMsgf("Downloading sources")
-	mf, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return fmt.Errorf("failed to read manifest at %s: %w", manifestPath, err)
-	}
-
-	// Fail early if the cache directory is not writable, instead of
-	// waiting for osbuild to fail after slow manifest generation.
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return fmt.Errorf("cannot create cache directory %q: %w\nHint: use --cache to specify a writable path", cacheDir, err)
-	}
-
 	opts := progress.OSBuildOptions{
-		StoreDir:   cacheDir,
+		StoreDir:   cachedir,
 		JSONOutput: jsonFmt,
 	}
 	return progress.RunOSBuild(pbar, mf, nil, &opts)
+}
+
+func cmdTaskBuild(cmd *cobra.Command, args []string) error {
+	taskdir := args[0]
+
+	task, err := readTaskInfo(taskdir)
+	if err != nil {
+		return err
+	}
+	if err := checkTaskVersion(task); err != nil {
+		return fmt.Errorf("incompatible task version: %w", err)
+	}
+
+	manifestPath := resolveTaskManifestName(taskdir, task.OutputBasename)
+	manifest, err := os.ReadFile(manifestPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		parentCmd := cmd.Parent()
+		return fmt.Errorf("manifest not found at %q: see '%s init --help'", manifestPath, parentCmd.CommandPath())
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read manifest at %q: %w", manifestPath, err)
+	}
+
+	cachedir := filepath.Join(taskdir, "cache")
+
+	format, err := cmd.Flags().GetString("format")
+	if err != nil {
+		return err
+	}
+
+	pbar, err := progressFromCmd(cmd, progress.ProgressConfig{
+		FilePath: filepath.Join(taskdir, fmt.Sprintf("%s.progress", task.OutputBasename)),
+		WithMsg:  true,
+	})
+	if err != nil {
+		return err
+	}
+
+	pbar.Start()
+	defer pbar.Stop()
+	go func() {
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+		<-c
+		pbar.Stop()
+	}()
+
+	pbar.SetPulseMsgf("Image building step")
+	buildOpts := &progress.OSBuildOptions{
+		OutputDir:  taskdir,
+		StoreDir:   cachedir,
+		JSONOutput: format == "json",
+
+		Metrics: task.Metrics,
+	}
+	if task.InVM {
+		// NOTE: Bad magic string!
+		// Add properties to pipelines and/or image types that specify which
+		// pipelines need to run in VMs when the option is set
+		buildOpts.InVm = []string{"image"}
+	}
+	exports := []string{}
+	for name := range task.Exports {
+		exports = append(exports, name)
+	}
+
+	if task.Buildlog {
+		buildLogWriter, err := openBuildLogWriter(taskdir, task.OutputBasename)
+		if err != nil {
+			return err
+		}
+		defer buildLogWriter.Close()
+		buildOpts.BuildLog = buildLogWriter
+	}
+
+	if err := progress.RunOSBuild(pbar, manifest, exports, buildOpts); err != nil {
+		return err
+	}
+
+	sboms, err := readTaskSBOMs(taskdir, task.SBOMs)
+	if err != nil {
+		return err
+	}
+	_, err = renameExports(exports, taskdir, task.Exports)
+
+	if err != nil {
+		return err
+	}
+	return writeSBOMs(taskdir, task.OutputBasename, sboms)
+}
+
+func readTaskInfo(workdir string) (taskInfo, error) {
+	taskInfoPath := filepath.Join(workdir, "task.json")
+	tijson, err := os.ReadFile(taskInfoPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return taskInfo{}, fmt.Errorf("task info not found at %q: see 'image-builder task init --help'", taskInfoPath)
+	}
+	if err != nil {
+		return taskInfo{}, fmt.Errorf("failed to read task info at %q: %w", taskInfoPath, err)
+	}
+
+	var task taskInfo
+	if err := json.Unmarshal(tijson, &task); err != nil {
+		return taskInfo{}, err
+	}
+
+	return task, nil
+}
+
+func checkTaskVersion(task taskInfo) error {
+	ibVersion := readVersionInfo().ImageBuilder
+
+	if ibVersion.Version != task.ImageBuilderVersion ||
+		ibVersion.Commit != task.ImageBuilderCommit {
+		return fmt.Errorf("using version %s (%s) but task was created by %s (%s)\ntasks must be processed by the same image-builder version that created them", ibVersion.Version, ibVersion.Commit, task.ImageBuilderVersion, task.ImageBuilderCommit)
+	}
+
+	return nil
+}
+
+func initRPMListWriter(rpmBasename, rpmDir string) manifestgen.RPMListWriterFunc {
+	return func(filename string, content io.Reader) error {
+		filename = fmt.Sprintf("%s.%s", rpmBasename, filename)
+		return fileWriter(rpmDir, filename, content)
+	}
 }
 
 func run() error {

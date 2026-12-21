@@ -102,8 +102,8 @@ func (t *bootcImageType) BootMode() platform.BootMode {
 		return platform.BOOT_NONE
 	}
 
-	// Other aarch64 images use UEFI.
-	if t.arch.arch == arch.ARCH_AARCH64 {
+	// Other aarch64 and riscv64 images use UEFI.
+	if t.arch.arch == arch.ARCH_AARCH64 || t.arch.arch == arch.ARCH_RISCV64 {
 		return platform.BOOT_UEFI
 	}
 
@@ -189,9 +189,9 @@ func (t *bootcImageType) getDefaultISOConfig() *distro.ISOConfig {
 }
 
 // keep in sync with "generic/imagetype.go:checkOptions()"
-func (t *bootcImageType) checkOptions(bp *blueprint.Blueprint) []string {
+func (t *bootcImageType) checkOptions(bp *blueprint.Blueprint) ([]string, error) {
 	if bp == nil {
-		return nil
+		return nil, nil
 	}
 
 	if err := distro.ValidateConfig(t, *bp); err != nil {
@@ -199,19 +199,30 @@ func (t *bootcImageType) checkOptions(bp *blueprint.Blueprint) []string {
 		// NOTE (validation-warnings): appending to warnings now, because this
 		// is breaking a lot of things the service
 		errAsWarning := fmt.Errorf("%s: %w", errPrefix, err)
-		return []string{errAsWarning.Error()}
+		return []string{errAsWarning.Error()}, nil
 	}
-	return nil
+
+	if err := validateInstallerKickstartContentsConflicts(bp.Customizations); err != nil {
+		return nil, fmt.Errorf("blueprint validation failed for image type %q: %w", t.Name(), err)
+	}
+	return nil, nil
 }
 
 func (t *bootcImageType) Manifest(bp *blueprint.Blueprint, options distro.ImageOptions, repos []rpmmd.RepoConfig, seedp *int64) (*manifest.Manifest, []string, error) {
-	validationWarnings := t.checkOptions(bp)
+	validationWarnings, err := t.checkOptions(bp)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	mani, manifestWarnings, err := t.manifestWithoutValidation(bp, options, seedp)
 	return mani, append(validationWarnings, manifestWarnings...), err
 }
 
 func (t *bootcImageType) manifestWithoutValidation(bp *blueprint.Blueprint, options distro.ImageOptions, seedp *int64) (*manifest.Manifest, []string, error) {
+	if t.Image != "bootc_disk" && options.Bootc != nil && options.Bootc.TargetRef != "" {
+		return nil, nil, fmt.Errorf("bootc target ref is not supported for image type %q", t.Name())
+	}
+
 	seed := distro.SeedFrom(seedp)
 	//nolint:gosec
 	rng := rand.New(rand.NewSource(seed))
@@ -270,6 +281,9 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 	filename := strings.Split(t.Filename(), ".")[0]
 
 	img := image.NewBootcDiskImage(platform, filename, containerSource, buildContainerSource)
+	if options.Bootc != nil {
+		img.TargetRef = options.Bootc.TargetRef
+	}
 	if opts := buildOptions(t); opts != nil {
 		img.BuildOptions = opts
 	}
@@ -277,6 +291,8 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 	img.Bootloader = bd.bootloader
 	img.UnifiedKernel = bd.unifiedKernel
 	img.Aboot = bd.containerType.IsAboot()
+	img.InstallVarMounts = bd.installVarMounts
+	img.InstallDeferVar = bd.installDeferVar
 
 	img.OSCustomizations.Subscription = options.Subscription
 	img.OSCustomizations.Users = users.UsersFromBP(customizations.GetUsers())
@@ -295,7 +311,10 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 		img.DiskCustomizations.MountConfiguration = *bd.sourceInfo.MountConfiguration
 	}
 
-	imageConfig := t.ImageTypeYAML.ImageConfig(bd.id, t.arch.Name())
+	imageConfig, err := expandKernelOptions(t.ImageTypeYAML.ImageConfig(bd.id, t.arch.Name()), bd.id, t.arch.Name())
+	if err != nil {
+		return nil, nil, err
+	}
 	if imageConfig != nil {
 		img.OSCustomizations.KernelOptionsAppend = imageConfig.KernelOptions
 	}
@@ -697,7 +716,10 @@ func (t *bootcImageType) manifestForBootcISO(bp *blueprint.Blueprint, options di
 		img.DiskCustomizations.MountConfiguration = *bd.sourceInfo.MountConfiguration
 	}
 
-	imageConfig := t.ImageTypeYAML.ImageConfig(bd.id, t.arch.Name())
+	imageConfig, err := expandKernelOptions(t.ImageTypeYAML.ImageConfig(bd.id, t.arch.Name()), bd.id, t.arch.Name())
+	if err != nil {
+		return nil, nil, err
+	}
 	if imageConfig != nil {
 		img.OSCustomizations.KernelOptionsAppend = imageConfig.KernelOptions
 	}
@@ -945,7 +967,10 @@ func (t *bootcImageType) manifestForPXETar(bp *blueprint.Blueprint, options dist
 		img.DiskCustomizations.MountConfiguration = *bd.sourceInfo.MountConfiguration
 	}
 
-	imageConfig := t.ImageTypeYAML.ImageConfig(bd.id, t.arch.Name())
+	imageConfig, err := expandKernelOptions(t.ImageTypeYAML.ImageConfig(bd.id, t.arch.Name()), bd.id, t.arch.Name())
+	if err != nil {
+		return nil, nil, err
+	}
 	if imageConfig != nil {
 		img.OSCustomizations.KernelOptionsAppend = imageConfig.KernelOptions
 	}
@@ -1118,11 +1143,11 @@ func (t *bootcImageType) genPartitionTable(customizations *blueprint.Customizati
 			if err := setDPSRootPartitionType(basept, t.arch.arch); err != nil {
 				return nil, err
 			}
-			// bootc installs the UKI into the ESP, so the XBOOTLDR partition
-			// of our default table would stay empty and only get in the way
-			// when systemd-gpt-auto-generator mounts it on /boot.
+			// bootc installs the UKI into the ESP, so the /boot partition
+			// of our default table is unnecessary.
 			basept.Partitions = slices.DeleteFunc(basept.Partitions, func(p disk.Partition) bool {
-				return p.Type == disk.XBootLDRPartitionGUID
+				mnt, ok := p.Payload.(disk.Mountable)
+				return ok && mnt.GetMountpoint() == "/boot"
 			})
 		}
 	}
@@ -1262,7 +1287,13 @@ func (t *bootcImageType) genPartitionTableFsCust(basept *disk.PartitionTable, fs
 		imageSize = datasizes.Size((uint64(imageSize) + uint64(datasizes.GiB) - 1) &^ (uint64(datasizes.GiB) - 1))
 	}
 
-	return disk.NewPartitionTable(basept, fsCustomizations, imageSize, partitioningMode, t.arch.arch, nil, bd.defaultFs, rng)
+	// Pass an empty map to skip the default directory size minimums.
+	var requiredSizes map[string]datasizes.Size
+	if bd.sourceInfo.RootfsSizeMultiplier != nil {
+		requiredSizes = map[string]datasizes.Size{}
+	}
+
+	return disk.NewPartitionTable(basept, fsCustomizations, imageSize, partitioningMode, t.arch.arch, requiredSizes, bd.defaultFs, rng)
 }
 
 func checkMountpoints(filesystems []blueprint.FilesystemCustomization, policy *pathpolicy.PathPolicies) error {

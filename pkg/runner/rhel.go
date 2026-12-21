@@ -8,6 +8,10 @@ type RHEL struct {
 }
 
 func (r *RHEL) String() string {
+	if r.Major >= 11 {
+		// RHEL 11 and newer runners use two digits for the minor version.
+		return fmt.Sprintf("org.osbuild.rhel%d%02d", r.Major, r.Minor)
+	}
 	return fmt.Sprintf("org.osbuild.rhel%d%d", r.Major, r.Minor)
 }
 
@@ -17,9 +21,11 @@ func (p *RHEL) GetBuildPackages() []string {
 	}
 	if p.Major >= 8 {
 		packages = append(packages,
-			"systemd",         // systemd-tmpfiles and systemd-sysusers
-			"platform-python", // osbuild
+			"systemd", // systemd-tmpfiles and systemd-sysusers
 		)
+	}
+	if p.Major >= 8 && p.Major < 11 {
+		packages = append(packages, "platform-python") // osbuild
 	}
 
 	if p.Major < 9 {

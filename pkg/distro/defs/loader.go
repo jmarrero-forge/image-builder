@@ -511,6 +511,7 @@ type ImageTypeYAML struct {
 	// - "os": packages for the os
 	// - "installer": packages for the installer
 	// - "container": extra package into an iot container
+	// - "uki": packages for an isolated, experimental UKI build tree
 	//
 	// - "blueprint": unused AFAICT
 	// - "build": unused AFAICT
@@ -532,6 +533,11 @@ type ImageTypeYAML struct {
 	Compression string                      `yaml:"compression"`
 	Environment environment.EnvironmentConf `yaml:"environment"`
 	Bootable    bool                        `yaml:"bootable"`
+	UKISeparate bool                        `yaml:"uki_separate,omitempty"`
+	UKIStrategy manifest.UKIStrategy        `yaml:"uki_strategy,omitempty"`
+	UKIInstall  string                      `yaml:"uki_install,omitempty"`
+
+	UKICopyModules bool `yaml:"uki_copy_modules,omitempty"`
 
 	BootISO                 bool `yaml:"boot_iso"`
 	UseLegacyAnacondaConfig bool `yaml:"use_legacy_anaconda_config"`
@@ -599,8 +605,9 @@ type sysextDef struct {
 }
 
 type extensionReleaseDef struct {
-	Name   string `yaml:"name,omitempty"`
-	Strict *bool  `yaml:"strict,omitempty"`
+	Name                 string `yaml:"name,omitempty"`
+	Strict               *bool  `yaml:"strict,omitempty"`
+	IncludeImageMetadata bool   `yaml:"include_image_metadata,omitempty"`
 }
 
 type partitionDef struct {
@@ -909,6 +916,7 @@ type SysextDef struct {
 	Standalone             bool
 	ExtensionReleaseName   string
 	ExtensionReleaseStrict *bool
+	IncludeImageMetadata   bool
 }
 
 func (s SysextDef) ExportPipelineNames() []string {
@@ -963,6 +971,7 @@ func (imgType *ImageTypeYAML) Sysexts(id distro.ID, archName string) []SysextDef
 			Standalone:             sysext.PackageConf.Standalone,
 			ExtensionReleaseName:   sysext.ExtensionRelease.Name,
 			ExtensionReleaseStrict: sysext.ExtensionRelease.Strict,
+			IncludeImageMetadata:   sysext.ExtensionRelease.IncludeImageMetadata,
 		})
 	}
 	return res
@@ -1092,6 +1101,35 @@ func (imgType *ImageTypeYAML) ImageConfig(id distro.ID, archName string) *distro
 	}
 
 	return imgConfig
+}
+
+func expandKernelOptions(config *distro.ImageConfig, id distro.ID, archName string) (*distro.ImageConfig, error) {
+	if config == nil {
+		return nil, nil
+	}
+	result := *config
+	if config.KernelOptions != nil {
+		result.KernelOptions = slices.Clone(config.KernelOptions)
+	}
+	data := struct {
+		Arch   string
+		Distro distro.ID
+	}{archName, id}
+	for i, option := range result.KernelOptions {
+		if !strings.Contains(option, "{{") {
+			continue
+		}
+		tmpl, err := template.New("kernel-option").Option("missingkey=error").Parse(option)
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse template for kernel option %q: %w", option, err)
+		}
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, data); err != nil {
+			return nil, fmt.Errorf("cannot execute template for kernel option %q: %w", option, err)
+		}
+		result.KernelOptions[i] = buf.String()
+	}
+	return &result, nil
 }
 
 // InstallerConfig returns the InstallerConfig for the given imgType

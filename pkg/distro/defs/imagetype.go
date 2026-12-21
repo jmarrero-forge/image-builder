@@ -58,6 +58,11 @@ type imageType struct {
 
 	environment environment.EnvironmentConf
 	bootable    bool
+	ukiSeparate bool
+	ukiStrategy manifest.UKIStrategy
+	ukiInstall  string
+
+	ukiCopyModules bool
 
 	bootISO                 bool
 	useLegacyAnacondaConfig bool
@@ -104,6 +109,10 @@ func newImageTypeFrom(d *distribution, ar *architecture, imgYAML ImageTypeYAML) 
 		mimeType:                   imgYAML.MimeType,
 		compression:                imgYAML.Compression,
 		bootable:                   imgYAML.Bootable,
+		ukiCopyModules:             imgYAML.UKICopyModules,
+		ukiSeparate:                imgYAML.UKISeparate,
+		ukiStrategy:                imgYAML.UKIStrategy,
+		ukiInstall:                 imgYAML.UKIInstall,
 		bootISO:                    imgYAML.BootISO,
 		useLegacyAnacondaConfig:    imgYAML.UseLegacyAnacondaConfig,
 		variant:                    imgYAML.Variant,
@@ -137,6 +146,10 @@ func newImageTypeFrom(d *distribution, ar *architecture, imgYAML ImageTypeYAML) 
 	if imageConfig == nil {
 		return imageType{}, fmt.Errorf("image type initialisation failed: nil image config for %s %s %s", d.Name(), ar.Name(), imgYAML.Name())
 	}
+	imageConfig, err = expandKernelOptions(imageConfig, d.ID(), ar.Name())
+	if err != nil {
+		return imageType{}, err
+	}
 	it.imageConfig = *imageConfig
 
 	installerConfig, err := imgYAML.InstallerConfig(d.ID(), ar.Name())
@@ -157,6 +170,27 @@ func newImageTypeFrom(d *distribution, ar *architecture, imgYAML ImageTypeYAML) 
 		it.diskConfig = *diskConfig
 	}
 
+	if imgYAML.UKISeparate && imgYAML.Image != "disk" {
+		return imageType{}, fmt.Errorf("uki_separate is only supported for disk images")
+	}
+	if imgYAML.UKICopyModules && !imgYAML.UKISeparate {
+		return imageType{}, fmt.Errorf("uki_copy_modules requires uki_separate")
+	}
+	if !imgYAML.UKISeparate && imgYAML.UKIStrategy != "" {
+		return imageType{}, fmt.Errorf("uki_strategy requires uki_separate")
+	}
+	if err := imgYAML.UKIStrategy.Validate(); err != nil {
+		return imageType{}, err
+	}
+	switch imgYAML.UKIInstall {
+	case "":
+	case manifest.UKIInstallType2:
+		if !imgYAML.UKISeparate {
+			return imageType{}, fmt.Errorf("uki_install requires uki_separate")
+		}
+	default:
+		return imageType{}, fmt.Errorf("unsupported uki_install value %q", imgYAML.UKIInstall)
+	}
 	switch imgYAML.Image {
 	case "disk":
 		it.image = diskImage
@@ -180,6 +214,8 @@ func newImageTypeFrom(d *distribution, ar *architecture, imgYAML ImageTypeYAML) 
 		it.image = ostreeSimplifiedInstallerImage
 	case "tar":
 		it.image = tarImage
+	case "initramfs":
+		it.image = initramfsImage
 	case "network-installer":
 		it.image = networkInstallerImage
 	case "pxe_tar":
@@ -540,7 +576,7 @@ func (t *imageType) checkOptions(bp *blueprint.Blueprint, options distro.ImageOp
 
 	d := t.Arch().Distro()
 	switch idLike := d.IDLike(); idLike {
-	case manifest.DISTRO_FEDORA, manifest.DISTRO_ELN, manifest.DISTRO_EL7, manifest.DISTRO_EL10:
+	case manifest.DISTRO_FEDORA, manifest.DISTRO_ELN, manifest.DISTRO_EL7, manifest.DISTRO_EL10, manifest.DISTRO_EL11:
 		// no specific options checkers
 	case manifest.DISTRO_EL8:
 		if err := checkOptionsRhel8(t, bp); err != nil {

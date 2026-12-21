@@ -3,6 +3,8 @@ package testregistry
 import (
 	"crypto/tls"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 
@@ -51,7 +53,11 @@ func basicAuthMiddleware(next http.Handler, creds credentials) http.Handler {
 }
 
 func newRegistry(creds *credentials) *Registry {
-	handler := registry.New()
+	// The go-containerregistry is very noisy, prints every request it gets to
+	// stderr, which makes it impossible to pinpoint a failure in a test that
+	// uses it. Silence the logging, we're not testing the registry itself.
+	discardLogger := registry.Logger(log.New(io.Discard, "", 0))
+	handler := registry.New(discardLogger)
 	if creds != nil {
 		handler = basicAuthMiddleware(handler, *creds)
 	}
@@ -93,13 +99,13 @@ func (img Image) Digest() string {
 }
 
 // PopulateWithManifestList adds a manifest list (index) to the registry with
-// the given ref. The list contains four containers, one for each architecture
-// (amd64, arm64, s390x, ppc64le).
+// the given ref. The list contains five containers, one for each architecture
+// (amd64, arm64, s390x, ppc64le, riscv64).
 // Returns the manifest list digest and a map of all the digests keyed by the architecture.
 func (r *Registry) PopulateWithManifestList(containerRef string) (string, map[string]Image, error) {
 	imageRef := r.Host() + "/" + containerRef
 
-	// Generate four random images, one for each architecture
+	// Generate five random images, one for each architecture
 	amd64, err := random.Image(1024, 1)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to generate random container image: %w", err)
@@ -132,6 +138,15 @@ func (r *Registry) PopulateWithManifestList(containerRef string) (string, map[st
 		return "", nil, fmt.Errorf("failed to generate random container image: %w", err)
 	}
 	ppc64leImageID, err := ppc64le.ConfigName()
+	if err != nil {
+		return "", nil, err
+	}
+
+	riscv64, err := random.Image(2014, 1)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to generate random container image: %w", err)
+	}
+	riscv64ImageID, err := riscv64.ConfigName()
 	if err != nil {
 		return "", nil, err
 	}
@@ -174,6 +189,15 @@ func (r *Registry) PopulateWithManifestList(containerRef string) (string, map[st
 				},
 			},
 		},
+		mutate.IndexAddendum{
+			Add: riscv64,
+			Descriptor: v1.Descriptor{
+				Platform: &v1.Platform{
+					Architecture: "riscv64",
+					OS:           "linux",
+				},
+			},
+		},
 	)
 
 	ref, err := name.ParseReference(imageRef)
@@ -211,6 +235,9 @@ func (r *Registry) PopulateWithManifestList(containerRef string) (string, map[st
 		},
 		"ppc64le": {
 			imageID: ppc64leImageID.String(),
+		},
+		"riscv64": {
+			imageID: riscv64ImageID.String(),
 		},
 	}
 	for _, imageManifest := range indexManifest.Manifests {

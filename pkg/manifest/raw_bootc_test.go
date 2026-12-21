@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -82,6 +84,17 @@ func TestRawBootcImageSerialize(t *testing.T) {
 	assert.Equal(t, "quay.io/centos-bootc/centos-bootc-dev:stream9", opts.TargetImgref)
 }
 
+func TestRawBootcImageTargetRef(t *testing.T) {
+	pipeline := makeFakeRawBootcPipeline()
+	pipeline.TargetRef = "quay.io/example/os:stable"
+	result, err := pipeline.Serialize()
+	require.NoError(t, err)
+	stage := findStage("org.osbuild.bootc.install-to-filesystem", result.Stages)
+	require.NotNil(t, stage)
+	opts := stage.Options.(*osbuild.BootcInstallToFilesystemOptions)
+	assert.Equal(t, pipeline.TargetRef, opts.TargetImgref)
+}
+
 func TestRawBootcImageSerializeMountsValidated(t *testing.T) {
 	mani := manifest.New()
 	runner := &runner.Linux{}
@@ -119,6 +132,128 @@ func TestRawBootcImageNonAbootNoneStillNeedsESP(t *testing.T) {
 	pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/")
 	_, err := pipeline.Serialize()
 	require.EqualError(t, err, "required mounts for bootupd stage [/boot/efi] missing")
+}
+
+// bootc may leave /var unseeded only when the post-install stages mount the
+// /var filesystems at boot: with fstab entries, or mount units on ostree.
+// UKI and aboot images (composefs) get no post-install stages.
+func TestRawBootcImageSerializeDeferVar(t *testing.T) {
+	type image struct {
+		name          string
+		unifiedKernel bool
+		aboot         bool
+	}
+	ostree := image{name: "ostree"}
+	uki := image{name: "uki", unifiedKernel: true}
+	aboot := image{name: "aboot", aboot: true}
+	fstab := osbuild.MOUNT_CONFIGURATION_FSTAB
+	units := osbuild.MOUNT_CONFIGURATION_UNITS
+	none := osbuild.MOUNT_CONFIGURATION_NONE
+	for _, tc := range []struct {
+		image       image
+		mountConfig osbuild.MountConfiguration
+		deferVar    bool
+		expectDefer bool
+	}{
+		{ostree, fstab, true, true},
+		{ostree, units, true, true},
+		{ostree, none, true, false},
+		{ostree, fstab, false, false},
+		{uki, fstab, true, false},
+		{uki, units, true, false},
+		{uki, none, true, false},
+		{aboot, fstab, true, false},
+		{aboot, units, true, false},
+		{aboot, none, true, false},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/defer=%v", tc.image.name, tc.mountConfig, tc.deferVar), func(t *testing.T) {
+			pipeline := makeFakeRawBootcPipeline()
+			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/var/opt", "/var/opt/app")
+			pipeline.UnifiedKernel = tc.image.unifiedKernel
+			pipeline.Aboot = tc.image.aboot
+			pipeline.DiskCustomizations.MountConfiguration = tc.mountConfig
+			pipeline.InstallVarMounts = true
+			pipeline.InstallDeferVar = tc.deferVar
+			serialized, err := pipeline.Serialize()
+			require.NoError(t, err)
+			stage := findStage("org.osbuild.bootc.install-to-filesystem", serialized.Stages)
+			require.NotNil(t, stage)
+			opts := stage.Options.(*osbuild.BootcInstallToFilesystemOptions)
+			assert.True(t, opts.InitializeVarMounts)
+			assert.Equal(t, tc.expectDefer, opts.DeferVar)
+		})
+	}
+}
+
+func TestRawBootcImageSerializeVarMounts(t *testing.T) {
+	bootMounts := []string{"/", "/boot", "/boot/efi"}
+	varMounts := []string{"/var/opt", "/var/opt/app"}
+	for _, tc := range []struct {
+		installVarMounts bool
+		installDeferVar  bool
+	}{
+		{false, false},
+		{false, true},
+		{true, false},
+		{true, true},
+	} {
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
+			pipeline := makeFakeRawBootcPipeline()
+			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/var/opt", "/var/opt/app", "/tmp")
+			pipeline.InstallVarMounts = tc.installVarMounts
+			pipeline.InstallDeferVar = tc.installDeferVar
+			pipeline.OSCustomizations.Users = []users.User{{Name: "alice"}}
+			pipeline.OSCustomizations.SELinux = "targeted"
+			serialized, err := pipeline.Serialize()
+			require.NoError(t, err)
+
+			// Only a bootc that initializes /var filesystems gets them mounted.
+			expectedInstallMounts := bootMounts
+			if tc.installVarMounts {
+				expectedInstallMounts = append(slices.Clone(bootMounts), varMounts...)
+			}
+			stage := findStage("org.osbuild.bootc.install-to-filesystem", serialized.Stages)
+			require.NotNil(t, stage)
+			assert.Equal(t, expectedInstallMounts, mountTargets(stage.Mounts))
+			// ...and asked to initialize them
+			opts := stage.Options.(*osbuild.BootcInstallToFilesystemOptions)
+			assert.Equal(t, tc.installVarMounts, opts.InitializeVarMounts)
+			// ...and not to seed /var below them, if it can
+			assert.Equal(t, tc.installVarMounts && tc.installDeferVar, opts.DeferVar)
+
+			// Customizations always see /var filesystems on top of the deployment,
+			// rather than hidden below its stateroot /var.
+			stage = findStage("org.osbuild.users", serialized.Stages)
+			require.NotNil(t, stage)
+			var mounts []string
+			for _, mount := range stage.Mounts {
+				mounts = append(mounts, mount.Type+":"+mount.Target)
+			}
+			assert.Equal(t, []string{
+				"org.osbuild.ext4:/", "org.osbuild.ext4:/boot", "org.osbuild.fat:/boot/efi", "org.osbuild.ext4:/tmp",
+				"org.osbuild.ostree.deployment:",
+				"org.osbuild.ext4:/var/opt", "org.osbuild.ext4:/var/opt/app",
+				"org.osbuild.bind:tree://",
+			}, mounts)
+
+			// setfiles does not cross mounts: each /var filesystem is relabeled.
+			var relabeled []string
+			for _, stage := range findStages("org.osbuild.selinux", serialized.Stages) {
+				if opts := stage.Options.(*osbuild.SELinuxStageOptions); strings.HasPrefix(opts.Target, "tree://") {
+					relabeled = append(relabeled, opts.Target)
+				}
+			}
+			assert.Equal(t, []string{"tree:///etc", "tree:///var", "tree:///var/opt", "tree:///var/opt/app"}, relabeled)
+		})
+	}
+}
+
+func mountTargets(mounts []osbuild.Mount) []string {
+	var targets []string
+	for _, mount := range mounts {
+		targets = append(targets, mount.Target)
+	}
+	return targets
 }
 
 func findMountIdx(mounts []osbuild.Mount, mntType string) int {
@@ -492,7 +627,7 @@ func TestRawBootcImageSerializeGrub2DStage(t *testing.T) {
 				Serial: "serial --unit=0 --speed=115200",
 			},
 			expectStage:  true,
-			expectedPath: "tree:///boot/grub2/console.cfg",
+			expectedPath: "mount://boot/grub2/console.cfg",
 		},
 		{
 			name: "all-console-fields",
@@ -502,7 +637,7 @@ func TestRawBootcImageSerializeGrub2DStage(t *testing.T) {
 				Serial:         "serial --unit=0 --speed=115200",
 			},
 			expectStage:  true,
-			expectedPath: "tree:///boot/grub2/console.cfg",
+			expectedPath: "mount://boot/grub2/console.cfg",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

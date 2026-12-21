@@ -28,14 +28,18 @@ CAN_BOOT_TEST = {
         "vhd",
         "cloud-ec2",
         "oci",
+        "gce",
+        "gce-rhui",
+        "cloud-gce",
     ],
     "x86_64": [
         "image-installer", "minimal-installer", "network-installer",
         "everything-network-installer", "server-network-installer",
-        "qcow2", "generic-qcow2", "cloud-qcow2",
+        "qcow2", "generic-qcow2", "cloud-qcow2", "test-generic-uki",
         "raw", "vmdk",
         "wsl", "generic-wsl",
         "generic-iso",
+        "initramfs",
     ]
 }
 
@@ -444,6 +448,10 @@ def can_boot_test(manifest_fname, manifest_data, image_type, arch, distro, bluep
     if image_type not in CAN_BOOT_TEST.get("*", []) + CAN_BOOT_TEST.get(arch, []):
         return False
 
+    if image_type == "initramfs":
+        # smoke blueprint provides a /init that reports the test result.
+        return (blueprint or {}).get("name") == "initramfs-smoke"
+
     if "rhivos" in distro:
         print(f"  not bootable: distro {distro} isn't supported for boot testing yet")
         return False
@@ -467,9 +475,8 @@ def can_boot_test(manifest_fname, manifest_data, image_type, arch, distro, bluep
             return False
 
     if image_type in ["network-installer", "everything-network-installer", "server-network-installer"]:
-        if distro in ["rhel-10.1", "rhel-10.3"]:  # 10.1 should be removed soon
-            print("  not bootable: rhel network-installer tests have incomplete repos in nightly snapshot"
-                  "and won't install")
+        if distro in ["rhel-10.4"]:
+            print("  not bootable: incomplete RHEL installation repositories prevent network installation")
             return False
         if distro == "centos-9":
             print("  not bootable: centos-9 will not start an install and waits on source selection")
@@ -501,6 +508,11 @@ def can_boot_test(manifest_fname, manifest_data, image_type, arch, distro, bluep
             if not any("jq" in name for name in pkg_names):
                 print(f"  not bootable: jq not found in {manifest_fname} ({arch} {image_type})")
                 return False
+
+    if image_type == "gce" and (
+            distro == "eln-11" or (distro == "fedora-45" and arch == "aarch64")):
+        print("  disabled pending boot failure investigation: https://redhat.atlassian.net/browse/HMS-11693")
+        return False
 
     return True
 

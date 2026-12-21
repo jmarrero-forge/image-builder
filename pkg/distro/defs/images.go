@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/osbuild/blueprint/pkg/blueprint"
+	"github.com/osbuild/image-builder/internal/common"
 	"github.com/osbuild/image-builder/pkg/arch"
 	"github.com/osbuild/image-builder/pkg/container"
 	"github.com/osbuild/image-builder/pkg/customizations/anaconda"
@@ -352,6 +353,7 @@ func osCustomizations(t *imageType, osPackageSet rpmmd.PackageSet, options distr
 
 	osc.Files = append(osc.Files, imageConfig.Files...)
 	osc.Directories = append(osc.Directories, imageConfig.Directories...)
+	osc.Symlinks = imageConfig.Symlinks
 
 	if imageConfig.NoBLS != nil {
 		osc.NoBLS = *imageConfig.NoBLS
@@ -496,8 +498,12 @@ func installerCustomizations(t *imageType, c *blueprint.Customizations, o distro
 
 		isc.ISOFiles = append(isc.ISOFiles, installerConfig.ISOFiles...)
 
-		if copyDTBs := installerConfig.CopyDTBs; copyDTBs != nil && *copyDTBs {
-			isc.CopyDTBs = true
+		if copyDTBsToISO := installerConfig.CopyDTBsToISO; copyDTBsToISO != nil && *copyDTBsToISO {
+			isc.CopyDTBsToISO = true
+		}
+
+		if copyDTBsToESP := installerConfig.CopyDTBsToESP; copyDTBsToESP != nil {
+			isc.CopyDTBsToESP = *copyDTBsToESP
 		}
 
 		if installerConfig.Payload != nil {
@@ -626,6 +632,10 @@ func isoCustomizations(t ISOImageType, c *blueprint.Customizations, architecture
 			isc.BootType = *isoboot
 		}
 
+		if espSize := isoConfig.ESPSize; espSize != nil {
+			isc.ESPSize = *espSize
+		}
+
 		if isoroot := isoConfig.RootfsType; isoroot != nil {
 			isc.RootfsType = *isoroot
 		}
@@ -684,6 +694,7 @@ func isoCustomizations(t ISOImageType, c *blueprint.Customizations, architecture
 
 func diskCustomizations(t *imageType) (manifest.DiskCustomizations, error) {
 	diskCust := manifest.NewDiskCustomizations()
+	diskCust.UKIInstall = t.ukiInstall
 
 	diskConfig := t.getDefaultDiskConfig()
 
@@ -753,6 +764,7 @@ func ostreeDeploymentCustomizations(
 	if err != nil {
 		return manifest.OSTreeDeploymentCustomizations{}, err
 	}
+	deploymentConf.Symlinks = imageConfig.Symlinks
 
 	language, keyboard := c.GetPrimaryLocale()
 	if language != nil {
@@ -779,6 +791,41 @@ func ostreeDeploymentCustomizations(
 	}
 
 	return deploymentConf, nil
+}
+
+func initramfsCustomizations(t *imageType, bp *blueprint.Blueprint, pkgSet rpmmd.PackageSet, payloadRepos []rpmmd.RepoConfig) (manifest.InitramfsTreeCustomizations, error) {
+	isc := manifest.InitramfsTreeCustomizations{}
+	cfg := t.getDefaultImageConfig()
+	customizations := bp.Customizations
+	dirs, err := blueprint.DirectoryCustomizationsToFsNodeDirectories(customizations.GetDirectories())
+	if err != nil {
+		return isc, err
+	}
+	files, err := blueprint.FileCustomizationsToFsNodeFiles(customizations.GetFiles())
+	if err != nil {
+		return isc, err
+	}
+	isc.Directories = slices.Concat(cfg.Directories, dirs)
+	isc.Files = slices.Concat(cfg.Files, files)
+	isc.Symlinks = cfg.Symlinks
+	isc.KernelModules = cfg.KernelModules
+	isc.Firmware = cfg.Firmware
+	isc.EnabledServices = cfg.EnabledServices
+	isc.DisabledServices = cfg.DisabledServices
+	isc.MaskedServices = cfg.MaskedServices
+
+	pkgSet.Repositories = slices.Concat(pkgSet.Repositories, payloadRepos)
+	if cfg.InstallWeakDeps != nil {
+		pkgSet.InstallWeakDeps = *cfg.InstallWeakDeps
+	}
+	isc.PackageSet = pkgSet
+
+	isc.BaseRPMOptions.GPGKeysFromTree = cfg.GPGKeyFiles
+	isc.BaseRPMOptions.InstallLangs = cfg.InstallLangs
+	if cfg.ExcludeDocs != nil {
+		isc.BaseRPMOptions.Exclude = &osbuild.Exclude{Docs: *cfg.ExcludeDocs}
+	}
+	return isc, nil
 }
 
 func buildOptions(t distro.ImageType) *manifest.BuildOptions {
@@ -809,6 +856,16 @@ func diskImage(t *imageType,
 		return nil, err
 	}
 	img.OSCustomizations.PayloadRepos = payloadRepos
+	if t.ukiSeparate {
+		if img.OSCustomizations.KernelName == "" {
+			return nil, fmt.Errorf("uki_separate requires a kernel selection")
+		}
+		img.UKI = &image.UKIConfig{
+			PackageSet:  t.packageSets["uki"],
+			Strategy:    t.ukiStrategy,
+			CopyModules: t.ukiCopyModules,
+		}
+	}
 
 	img.DiskCustomizations, err = diskCustomizations(t)
 	if err != nil {
@@ -828,8 +885,9 @@ func diskImage(t *imageType,
 	img.VPCForceSize = t.diskImageVPCForceSize
 
 	d := t.Arch().Distro()
+	distroID := d.ID()
 	for _, sysext := range t.sysexts {
-		img.Sysexts = append(img.Sysexts, image.SysextConfig{
+		cfg := image.SysextConfig{
 			Name:                      sysext.Name,
 			Format:                    sysext.Format,
 			ExtensionReleaseID:        strings.ToLower(d.Product()),
@@ -840,7 +898,12 @@ func diskImage(t *imageType,
 			ExcludePaths:              sysext.ExcludePaths,
 			PackageSet:                sysext.Packages,
 			Standalone:                sysext.Standalone,
-		})
+		}
+		if sysext.IncludeImageMetadata {
+			cfg.ExtensionReleaseImageID = distroID.ImageID
+			cfg.ExtensionReleaseImageVersion = distroID.ImageVersion
+		}
+		img.Sysexts = append(img.Sysexts, cfg)
 	}
 
 	for _, sp := range t.partitions {
@@ -867,6 +930,21 @@ func diskImage(t *imageType,
 		img.OSNick = t.Arch().Distro().Codename()
 	}
 
+	return img, nil
+}
+
+func initramfsImage(t *imageType, bp *blueprint.Blueprint, _ distro.ImageOptions,
+	packageSets map[string]rpmmd.PackageSet, payloadRepos []rpmmd.RepoConfig,
+	_ []container.SourceSpec, _ *rand.Rand) (image.ImageKind, error) {
+	img := image.NewInitramfs(t.platform, t.Filename())
+	img.BuildOptions = buildOptions(t)
+	img.Compression = t.compression
+
+	var err error
+	img.Customizations, err = initramfsCustomizations(t, bp, packageSets["initramfs"], payloadRepos)
+	if err != nil {
+		return nil, err
+	}
 	return img, nil
 }
 
@@ -1009,6 +1087,10 @@ func imageInstallerImage(t *imageType,
 	// XXX these bits should move into the `installerCustomization` function
 	// XXX directly
 	img.InstallerCustomizations.EnabledAnacondaModules = append(img.InstallerCustomizations.EnabledAnacondaModules, anaconda.ModuleUsers)
+	if common.ValueOrEmpty(img.Kickstart.Language) != "" || common.ValueOrEmpty(img.Kickstart.Keyboard) != "" {
+		img.InstallerCustomizations.EnabledAnacondaModules =
+			append(img.InstallerCustomizations.EnabledAnacondaModules, anaconda.ModuleLocalization)
+	}
 
 	if img.Kickstart.Unattended {
 		img.InstallerCustomizations.KernelOptionsAppend = append(installerConfig.KickstartUnattendedExtraKernelOpts, img.InstallerCustomizations.KernelOptionsAppend...)
@@ -1404,23 +1486,25 @@ func networkInstallerImage(t *imageType,
 	}
 
 	var err error
+	// NOTE: The network installer only supports adding locale, users and groups
 	img.Kickstart, err = kickstart.New(customizations)
 	if err != nil {
 		return nil, err
 	}
-	// NOTE: The network installer only supports adding users and groups
+	language, keyboard := customizations.GetPrimaryLocale()
+	if language != nil {
+		img.Language = *language
+		img.Kickstart.Language = language
+	}
+	if keyboard != nil {
+		img.Kickstart.Keyboard = keyboard
+	}
 
 	// If we have an empty kickstart options we don't want to put it on
 	// the image at all as an empty kickstart will create an empty kickstart
 	// file. In the netinst case we want *no* kickstart file at all.
 	if img.Kickstart.IsZero() {
 		img.Kickstart = nil
-	}
-
-	language, _ := customizations.GetPrimaryLocale()
-
-	if language != nil {
-		img.Language = *language
 	}
 
 	img.ExtraBasePackages = packageSets[installerPkgsKey]
@@ -1439,6 +1523,11 @@ func networkInstallerImage(t *imageType,
 		img.RootfsCompression = img.ISOCustomizations.ErofsOptions.Compression.Method
 	} else {
 		img.RootfsCompression = "xz"
+	}
+
+	if img.Kickstart != nil && (common.ValueOrEmpty(img.Kickstart.Language) != "" || common.ValueOrEmpty(img.Kickstart.Keyboard) != "") {
+		img.InstallerCustomizations.EnabledAnacondaModules =
+			append(img.InstallerCustomizations.EnabledAnacondaModules, anaconda.ModuleLocalization)
 	}
 
 	if tweaks := t.arch.distro.GetTweaks(); tweaks != nil && tweaks.RPMKeys != nil && tweaks.RPMKeys.BinPath != "" {

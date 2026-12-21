@@ -19,9 +19,9 @@ jobs:
       matrix:
         fedora_version:
           - name: previous
-            version: 43
-          - name: current
             version: 44
+          - name: current
+            version: 45
             # Enable this when we get osbuild rpm builds for Fedora 44
             # - name: rawhide
             #   version: rawhide
@@ -60,7 +60,7 @@ jobs:
       - name: Run unit tests
         # Skip tests that resolve manifests from local container storage.
         # They are tested separately (see gitlab-ci.yml)
-        run: go test -count=1 -race -timeout 20m ./... -test.skip 'TestBlockingResolverLocalManifest|TestResolverLocalManifest|TestGetManifestLocal'
+        run: go test -count=1 -race -timeout 20m ./... -test.skip 'TestBlockingResolverLocalManifest|TestResolverLocalManifest|TestGetManifestLocal|TestResolveFromRemoteIndexPull'
 
       - name: Run depsolver tests with force-dnf to make sure it's not skipped
         run: go test -count=1 -race ./pkg/depsolvednf/... -force-dnf
@@ -117,7 +117,7 @@ jobs:
       - name: Run unit tests
         # Skip tests that resolve manifests from local container storage.
         # They are tested separately (see gitlab-ci.yml)
-        run: go test -count=1 -race -timeout 20m ./... -test.skip 'TestBlockingResolverLocalManifest|TestResolverLocalManifest|TestGetManifestLocal'
+        run: go test -count=1 -race -timeout 20m ./... -test.skip 'TestBlockingResolverLocalManifest|TestResolverLocalManifest|TestGetManifestLocal|TestResolveFromRemoteIndexPull'
 
       - name: Run depsolver tests with force-dnf to make sure it's not skipped
         run: go test -count=1 -race ./pkg/depsolvednf/... -force-dnf
@@ -133,7 +133,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.25.14"
+          go-version: "1.26.10"
         id: go
 
       - name: Check out code into the Go module directory
@@ -156,7 +156,7 @@ jobs:
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.8
+          version: v2.9
           args: --verbose --timeout 5m0s
 
   shellcheck:
