@@ -9,6 +9,7 @@ import (
 
 	"github.com/osbuild/blueprint/pkg/blueprint"
 	"github.com/osbuild/image-builder/internal/common"
+	"github.com/osbuild/image-builder/pkg/bootc"
 	"github.com/osbuild/image-builder/pkg/customizations/subscription"
 	"github.com/osbuild/image-builder/pkg/datasizes"
 	"github.com/osbuild/image-builder/pkg/disk"
@@ -1191,4 +1192,64 @@ func TestComposefsUnifiedKernelCustomizationsWarn(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, warnings)
 	assert.Contains(t, warnings[0], "not supported")
+}
+
+func TestComposefsVarFilesystem(t *testing.T) {
+	lvmDisk := func(mountpoints ...string) *blueprint.Customizations {
+		vg := blueprint.PartitionCustomization{
+			Type:            "lvm",
+			MinSize:         10 * datasizes.GiB,
+			VGCustomization: blueprint.VGCustomization{Name: "vg"},
+		}
+		for idx, mountpoint := range append([]string{"/"}, mountpoints...) {
+			vg.LogicalVolumes = append(vg.LogicalVolumes, blueprint.LVCustomization{
+				Name:                         fmt.Sprintf("lv%d", idx),
+				MinSize:                      1 * datasizes.GiB,
+				FilesystemTypedCustomization: blueprint.FilesystemTypedCustomization{Mountpoint: mountpoint, FSType: "xfs"},
+			})
+		}
+		return &blueprint.Customizations{Disk: &blueprint.DiskCustomization{Partitions: []blueprint.PartitionCustomization{vg}}}
+	}
+	none := bootc.SetupRootVar{Mount: "none"}
+	const hidden = "cannot use a separate /var filesystem with this container image, which is installed with the composefs backend: bootc's composefs initramfs mounts its own /var over it (bind, from /usr/lib/composefs/setup-root-conf.toml)"
+
+	for _, tc := range []struct {
+		name           string
+		ostree         bool
+		unifiedKernel  bool
+		composefsVar   bootc.SetupRootVar
+		kargsD         []string
+		customizations *blueprint.Customizations
+		expectErr      string
+	}{
+		{name: "var, bound", customizations: lvmDisk("/var", "/var/log"), expectErr: hidden},
+		{name: "var, none", composefsVar: none, customizations: lvmDisk("/var", "/var/log")},
+		{name: "var, volatile overlay in kargs.d", kargsD: []string{"systemd.volatile=overlay"}, customizations: lvmDisk("/var")},
+		{name: "var, volatile state in the blueprint", composefsVar: none, customizations: func() *blueprint.Customizations {
+			c := lvmDisk("/var")
+			c.Kernel = &blueprint.KernelCustomization{Append: "systemd.volatile=state"}
+			return c
+		}(), expectErr: "the kernel command line has systemd.volatile=state"},
+		{name: "below var, bound", customizations: lvmDisk("/var/log")},
+		{name: "var on ostree", ostree: true, customizations: lvmDisk("/var")},
+		{name: "var on a UKI", unifiedKernel: true, customizations: lvmDisk("/var")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imgType := NewTestBootcImageType(t, "qcow2")
+			bd := imgType.arch.distro.(*BootcDistro)
+			bd.composefs = !tc.ostree
+			bd.unifiedKernel = tc.unifiedKernel
+			bd.composefsVar = tc.composefsVar
+			bd.kargsD = tc.kargsD
+
+			bp := &blueprint.Blueprint{Customizations: tc.customizations}
+			_, _, err := imgType.Manifest(bp, distro.ImageOptions{}, nil, common.ToPtr(int64(0)))
+			if tc.expectErr != "" {
+				assert.ErrorContains(t, err, tc.expectErr)
+				assert.ErrorContains(t, err, `the image needs [var] mount = "none"`)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }

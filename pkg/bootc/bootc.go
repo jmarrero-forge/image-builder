@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/osbuild/image-builder/pkg/bib/osinfo"
 )
 
@@ -61,6 +63,14 @@ type Info struct {
 	// Is the container composefs-native, so that "bootc install" uses the
 	// composefs backend for it rather than ostree?
 	Composefs bool
+
+	// How bootc's composefs initramfs mounts /var, from the setup-root
+	// configuration of a composefs-native container
+	ComposefsVar SetupRootVar
+
+	// The kernel arguments in the container's /usr/lib/bootc/kargs.d, for
+	// its architecture, as "bootc container inspect" lists them
+	Kargs []string
 
 	// Does the container's bootc initialize filesystems mounted at /var
 	// (and below) during "bootc install to-filesystem"?
@@ -167,4 +177,120 @@ func defaultsToComposefs(root fs.FS) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// SetupRootVar is the [var] section of the setup-root configuration, which
+// says how bootc's composefs initramfs mounts /var; see
+// bootc-setup-root-conf(5).
+type SetupRootVar struct {
+	// The mount type: none, bind, overlay or transient, or empty if unset
+	Mount string
+	// Whether /var is transient when no mount type is set
+	Transient bool
+}
+
+// The [var] mount types of the setup-root configuration, and their aliases.
+const (
+	setupRootMountNone      = "none"
+	setupRootMountBind      = "bind"
+	setupRootMountOverlay   = "overlay"
+	setupRootMountTransient = "transient"
+)
+
+var setupRootMountAliases = map[string]string{
+	setupRootMountNone:      setupRootMountNone,
+	"root":                  setupRootMountNone,
+	setupRootMountBind:      setupRootMountBind,
+	setupRootMountOverlay:   setupRootMountOverlay,
+	setupRootMountTransient: setupRootMountTransient,
+	"volatile":              setupRootMountTransient,
+}
+
+// readSetupRootVar reads the [var] section of the container's setup-root
+// configuration, following symlinks within the container's root as dracut
+// does when it copies the file into the initramfs. A missing file (such as a
+// dangling symlink) means the defaults.
+func readSetupRootVar(root fs.FS) (SetupRootVar, error) {
+	name, exists, err := resolveInRoot(root, composefsSetupRootConf)
+	if err != nil || !exists {
+		return SetupRootVar{}, err
+	}
+	data, err := fs.ReadFile(root, name)
+	if err != nil {
+		return SetupRootVar{}, fmt.Errorf("cannot read /%s in the container: %w", composefsSetupRootConf, err)
+	}
+	var conf struct {
+		Var struct {
+			Mount     *string `toml:"mount"`
+			Transient bool    `toml:"transient"`
+		} `toml:"var"`
+	}
+	if _, err := toml.Decode(string(data), &conf); err != nil {
+		return SetupRootVar{}, fmt.Errorf("cannot parse /%s in the container: %w", composefsSetupRootConf, err)
+	}
+	v := SetupRootVar{Transient: conf.Var.Transient}
+	if conf.Var.Mount != nil {
+		mount, ok := setupRootMountAliases[*conf.Var.Mount]
+		if !ok {
+			return SetupRootVar{}, fmt.Errorf("cannot parse /%s in the container: unknown [var] mount type %q", composefsSetupRootConf, *conf.Var.Mount)
+		}
+		v.Mount = mount
+	}
+	return v, nil
+}
+
+// kargValue returns the value of the kernel argument key=value in kargs, of
+// its first occurrence as bootc's initramfs reads it (linux-kernel-cmdline's
+// find), or of its last one as systemd does (proc_cmdline_get_key). Both
+// treat "-" and "_" in the key as the same. Each element of kargs may hold
+// several space-separated arguments. A bare key has an empty value.
+func kargValue(kargs []string, key string, last bool) (string, bool) {
+	normalize := func(k string) string { return strings.ReplaceAll(k, "-", "_") }
+	var value string
+	var found bool
+	for _, karg := range kargs {
+		for _, arg := range strings.Fields(karg) {
+			k, v, _ := strings.Cut(arg, "=")
+			if normalize(k) != normalize(key) {
+				continue
+			}
+			if !last {
+				return v, true
+			}
+			value, found = v, true
+		}
+	}
+	return value, found
+}
+
+// systemdVolatileKarg makes /var (state) or the whole root (overlay) volatile.
+const systemdVolatileKarg = "systemd.volatile"
+
+// CheckVarFilesystem returns an error saying why a filesystem mounted on /var
+// itself at boot would not be what /var shows, given the kernel command line,
+// or nil if it would be. bootc's composefs initramfs bind-mounts its state
+// directory over /var (or mounts an overlay there) unless the setup-root
+// configuration says "none", which systemd.volatile=state or =overlay also
+// imply when no mount type is set. systemd.volatile=state additionally has
+// systemd mount a tmpfs on /var.
+func (v SetupRootVar) CheckVarFilesystem(kargs []string) error {
+	if volatile, _ := kargValue(kargs, systemdVolatileKarg, true); volatile == "state" {
+		return fmt.Errorf("the kernel command line has %s=state, with which systemd mounts a tmpfs on /var", systemdVolatileKarg)
+	}
+	volatile, _ := kargValue(kargs, systemdVolatileKarg, false)
+	mount := v.Mount
+	if mount == "" {
+		switch {
+		case v.Transient:
+			mount = setupRootMountTransient
+		case volatile == "overlay":
+			mount = setupRootMountNone
+		default:
+			mount = setupRootMountBind
+		}
+	}
+	if mount != setupRootMountNone {
+		return fmt.Errorf("bootc's composefs initramfs mounts its own /var over it (%s, from /%s)", mount, composefsSetupRootConf)
+	}
+	return nil
 }

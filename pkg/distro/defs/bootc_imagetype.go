@@ -187,6 +187,23 @@ func (t *bootcImageType) SupportedBlueprintOptions() []string {
 	return append(t.ImageTypeYAML.Blueprint.SupportedOptions, "name", "version", "description")
 }
 
+// checkComposefsVarFilesystem returns an error if the partition table has a
+// filesystem on /var itself that a composefs image wouldn't use, because
+// bootc's initramfs mounts its own /var over it. installKargs are the kernel
+// arguments passed to the installation, which come after the image's kargs.d
+// on the kernel command line.
+func (t *bootcImageType) checkComposefsVarFilesystem(pt *disk.PartitionTable, installKargs []string) error {
+	bd := t.arch.distro.(*BootcDistro)
+	if !t.composefsDisk() || pt.FindMountable("/var") == nil {
+		return nil
+	}
+	kargs := append(slices.Clone(bd.kargsD), installKargs...)
+	if err := bd.composefsVar.CheckVarFilesystem(kargs); err != nil {
+		return fmt.Errorf("cannot use a separate /var filesystem with this container image, which is installed with the composefs backend: %w. To use one, the image needs [var] mount = \"none\" in /usr/lib/composefs/setup-root-conf.toml, an initramfs regenerated with it, and no systemd.volatile=state; otherwise only put directories below /var on separate filesystems", err)
+	}
+	return nil
+}
+
 // composefsDisk returns whether the image type is a disk installed with the
 // composefs backend that bootc writes BLS entries for: not a UKI or aboot
 // image, which have the boot command line built in.
@@ -444,6 +461,9 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 		return nil, nil, err
 	}
 	img.PartitionTable = pt
+	if err := t.checkComposefsVarFilesystem(pt, img.OSCustomizations.KernelOptionsAppend); err != nil {
+		return nil, nil, err
+	}
 
 	// Check Directory/File Customizations are valid
 	dc := customizations.GetDirectories()
