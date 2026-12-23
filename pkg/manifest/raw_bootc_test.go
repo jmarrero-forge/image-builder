@@ -270,19 +270,22 @@ func TestRawBootcImageSerializeComposefs(t *testing.T) {
 	fstab := osbuild.MOUNT_CONFIGURATION_FSTAB
 	units := osbuild.MOUNT_CONFIGURATION_UNITS
 	none := osbuild.MOUNT_CONFIGURATION_NONE
+	// all but bootc's own
+	mounts := []string{"/data", "/var/opt", "/var/opt/app"}
 	for _, tc := range []struct {
 		image       image
 		mountConfig osbuild.MountConfiguration
 		// expected
 		composefs   bool
 		kargs       bool
+		mountKargs  []string
 		postInstall bool
 	}{
 		{image: ostree, mountConfig: units, kargs: true, postInstall: true},
 		{image: ostree, mountConfig: fstab, kargs: true, postInstall: true},
 		{image: ostree, mountConfig: none, kargs: true, postInstall: true},
-		{image: composefs, mountConfig: units, composefs: true, kargs: true},
-		{image: composefs, mountConfig: fstab, composefs: true, kargs: true},
+		{image: composefs, mountConfig: units, composefs: true, kargs: true, mountKargs: mounts},
+		{image: composefs, mountConfig: fstab, composefs: true, kargs: true, mountKargs: mounts},
 		{image: composefs, mountConfig: none, composefs: true, kargs: true},
 		{image: uki, mountConfig: units, composefs: true},
 		{image: ukiComposefs, mountConfig: units, composefs: true},
@@ -290,7 +293,7 @@ func TestRawBootcImageSerializeComposefs(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%s/%s", tc.image.name, tc.mountConfig), func(t *testing.T) {
 			pipeline := makeFakeRawBootcPipeline()
-			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/var/opt", "/var/opt/app")
+			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/data", "/var/opt", "/var/opt/app")
 			pipeline.Composefs = tc.image.composefs
 			pipeline.UnifiedKernel = tc.image.unifiedKernel
 			pipeline.Aboot = tc.image.aboot
@@ -310,11 +313,23 @@ func TestRawBootcImageSerializeComposefs(t *testing.T) {
 				assert.Nil(t, opts.ComposeFS)
 			}
 
-			if tc.kargs {
-				assert.Equal(t, []string{"karg1"}, opts.Kargs)
-			} else {
-				assert.Empty(t, opts.Kargs)
+			// The kernel command line mounts the filesystems on composefs
+			// images that have one, other than those bootc mounts itself.
+			var kargs, mountKargs []string
+			for _, karg := range opts.Kargs {
+				if mountExtra, ok := strings.CutPrefix(karg, "systemd.mount-extra="); ok {
+					mountKargs = append(mountKargs, strings.Split(mountExtra, ":")[1])
+				} else {
+					kargs = append(kargs, karg)
+				}
 			}
+			if tc.kargs {
+				assert.Equal(t, []string{"karg1"}, kargs)
+			} else {
+				assert.Empty(t, kargs)
+			}
+			assert.Equal(t, tc.mountKargs, mountKargs)
+			assert.Equal(t, []string{"karg1"}, pipeline.OSCustomizations.KernelOptionsAppend)
 
 			// Only ostree has a deployment for the post-install stages.
 			assert.Equal(t, tc.postInstall, findStage("org.osbuild.users", serialized.Stages) != nil)

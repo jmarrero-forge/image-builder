@@ -253,6 +253,14 @@ func (c *Container) ResolveInfo(variant string) (*Info, error) {
 	}
 	bootcInfo.setInstallFeatures(features)
 
+	// only grub/BLS composefs images get mounts that need it
+	if bootcInfo.Composefs && !bootcInfo.UnifiedKernel && !bootcInfo.ContainerType.IsAboot() {
+		bootcInfo.RootTree, err = readRootTree(c.RootFS())
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	size, err := getContainerSize(c.ref, c.storeOpts)
 	if err != nil {
 		return nil, err

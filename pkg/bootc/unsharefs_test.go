@@ -108,6 +108,23 @@ func TestPodmanUnshareFSLstatReadLink(t *testing.T) {
 	}
 }
 
+func TestPodmanUnshareFSReadDirDanglingSymlink(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "real"), 0755))
+	require.NoError(t, os.Symlink("real", filepath.Join(root, "link")))
+	require.NoError(t, os.Symlink("missing", filepath.Join(root, "dangling")))
+	fsys := newTestFS(t, root)
+
+	entries, err := fs.ReadDir(fsys, ".")
+	require.NoError(t, err)
+	types := map[string]fs.FileMode{}
+	for _, entry := range entries {
+		types[entry.Name()] = entry.Type()
+	}
+	// symlinks are followed, so only a dangling one is a symlink
+	assert.Equal(t, map[string]fs.FileMode{"dangling": fs.ModeSymlink, "link": fs.ModeDir, "real": fs.ModeDir}, types)
+}
+
 func TestPodmanUnshareFSReadDir(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0755))

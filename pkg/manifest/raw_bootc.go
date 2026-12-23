@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/osbuild/image-builder/internal/common"
@@ -194,6 +195,38 @@ func (p *RawBootcImage) mountsVarAtBoot() bool {
 	}
 }
 
+// composefsBootcMountpoints are the mountpoints that bootc itself sets up on
+// composefs: / with root=, a separate /boot with its own systemd.mount-extra
+// argument, and the ESP, which bootc mounts only while it updates the boot
+// entries.
+var composefsBootcMountpoints = []string{"/", "/boot", "/boot/efi"}
+
+// installKernelArgs returns the kernel arguments for the installation. On
+// composefs, with a kernel command line that bootc writes (not a unified
+// kernel or aboot), they also mount the other filesystems and swap areas
+// (systemd.mount-extra and systemd.swap-extra), because there are no
+// post-install stages to configure that. bootc does the same for a separate
+// /boot, rather than writing /etc/fstab, which a transient /etc would lose.
+// bootc writes them into the BLS entry, and upgrades, switches and rollbacks
+// keep them like the other kernel arguments. So both the "units" and the
+// "fstab" mount configurations become kernel arguments there, not mount
+// units or /etc/fstab entries; "none" means none.
+func (p *RawBootcImage) installKernelArgs() ([]string, error) {
+	// Unified kernels cannot have custom kernel options
+	if p.UnifiedKernel || p.Aboot {
+		return nil, nil
+	}
+	kargs := slices.Clone(p.OSCustomizations.KernelOptionsAppend)
+	if p.composefs() && p.DiskCustomizations.MountConfiguration != osbuild.MOUNT_CONFIGURATION_NONE {
+		mountKargs, err := osbuild.GenSystemdMountExtraKargs(p.PartitionTable, composefsBootcMountpoints)
+		if err != nil {
+			return nil, fmt.Errorf("cannot mount the filesystems at boot: %w", err)
+		}
+		kargs = append(kargs, mountKargs...)
+	}
+	return kargs, nil
+}
+
 func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	pipeline, err := p.Base.serialize()
 	if err != nil {
@@ -228,10 +261,12 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	if len(p.containerSpecs) != 1+len(p.PayloadContainers) {
 		return osbuild.Pipeline{}, fmt.Errorf("expected %d container(s) but got %v", 1+len(p.PayloadContainers), p.containerSpecs)
 	}
-	opts := &osbuild.BootcInstallToFilesystemOptions{}
-	// Unified kernels cannot have custom kernel options
-	if !p.UnifiedKernel && !p.Aboot {
-		opts.Kargs = p.OSCustomizations.KernelOptionsAppend
+	kargs, err := p.installKernelArgs()
+	if err != nil {
+		return osbuild.Pipeline{}, err
+	}
+	opts := &osbuild.BootcInstallToFilesystemOptions{
+		Kargs: kargs,
 	}
 	// Ask for the backend even where bootc would pick it by itself: bootc
 	// reads the composefs-native markers from the root it runs in, which is

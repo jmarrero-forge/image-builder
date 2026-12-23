@@ -128,7 +128,8 @@ func (fsys podmanUnshareFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	// -L follows symlinks so that symlinked directories report as 'd'.
+	// -L follows symlinks so that symlinked directories report as 'd'; only
+	// dangling symlinks still report as 'l'.
 	out, err := fsys.run("find", "-L", fsys.fullPath(name),
 		"-maxdepth", "1", "-mindepth", "1", "-printf", "%y"+fieldSep+"%s"+fieldSep+`%f\0`)
 	if err != nil {
@@ -145,7 +146,7 @@ func (fsys podmanUnshareFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			continue
 		}
 		size, _ := strconv.ParseInt(f[1], 10, 64)
-		entries = append(entries, dirEntry{name: f[2], isDir: f[0] == "d", size: size})
+		entries = append(entries, dirEntry{name: f[2], isDir: f[0] == "d", isSymlink: f[0] == "l", size: size})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	return entries, nil
@@ -195,16 +196,20 @@ func (fi fileInfo) IsDir() bool        { return fi.isDir }
 func (fi fileInfo) Sys() any           { return nil }
 
 type dirEntry struct {
-	name  string
-	isDir bool
-	size  int64
+	name      string
+	isDir     bool
+	isSymlink bool
+	size      int64
 }
 
 func (e dirEntry) Name() string { return e.name }
 func (e dirEntry) IsDir() bool  { return e.isDir }
 func (e dirEntry) Type() fs.FileMode {
-	if e.isDir {
+	switch {
+	case e.isDir:
 		return fs.ModeDir
+	case e.isSymlink:
+		return fs.ModeSymlink
 	}
 	return 0
 }

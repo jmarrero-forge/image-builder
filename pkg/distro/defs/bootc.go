@@ -29,6 +29,7 @@ type BootcDistro struct {
 	containerType   bootc.ContainerType
 	composefs       bool
 	bootloader      *string
+	rootTree        bootc.RootTree
 	// set from the build container, which runs "bootc install"
 	installVarMounts bool
 	installDeferVar  bool
@@ -161,6 +162,7 @@ func NewBootcWithLoader(loader *Loader, name string, cinfo *bootc.Info) (*BootcD
 		releasever:       osInfo.OSRelease.VersionID,
 		rootfsMinSize:    rootfsMinSize,
 		bootloader:       cinfo.Bootloader,
+		rootTree:         cinfo.RootTree,
 		unifiedKernel:    cinfo.UnifiedKernel,
 		composefs:        cinfo.Composefs,
 		installVarMounts: cinfo.InstallVarMounts,

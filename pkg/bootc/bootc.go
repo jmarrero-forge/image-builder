@@ -72,6 +72,10 @@ type Info struct {
 
 	// What bootloader should be passed?
 	Bootloader *string
+
+	// The directories of a composefs-native container's read-only root
+	// filesystem that a filesystem could be mounted on
+	RootTree RootTree `json:"-" yaml:"-"`
 }
 
 // setInstallFeatures records which of the features listed by the container's

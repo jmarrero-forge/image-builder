@@ -195,6 +195,76 @@ func (t *bootcImageType) composefsDisk() bool {
 	return t.Image == "bootc_disk" && bd.composefs && !bd.unifiedKernel && !bd.containerType.IsAboot()
 }
 
+// composefsReservedMountpoints are where a filesystem would cover what
+// bootc's composefs backend or systemd mounts: the composefs image's /usr,
+// the state directory's /etc, the physical root at /sysroot, and the API
+// filesystems. /boot is bootc's too, except for the ESP at /boot/efi.
+var composefsReservedMountpoints = []string{"/dev", "/etc", "/proc", "/run", "/sys", "/sysroot", "/usr"}
+
+// checkComposefsMountpoints returns an error if a filesystem of the partition
+// table can't be mounted at boot on a composefs image, whose root filesystem
+// is read-only: its mountpoint must exist in the image and not be one that
+// bootc or systemd mounts. Filesystems on /var and below are mounted on the
+// writable /var, as are those below another filesystem of the partition
+// table, on which systemd creates the mountpoint; /, /boot and the ESP are
+// bootc's. Nothing is checked with the "none" mount configuration, which
+// mounts nothing.
+func (t *bootcImageType) checkComposefsMountpoints(pt *disk.PartitionTable, mountConfiguration osbuild.MountConfiguration) error {
+	bd := t.arch.distro.(*BootcDistro)
+	if !t.composefsDisk() || mountConfiguration == osbuild.MOUNT_CONFIGURATION_NONE {
+		return nil
+	}
+	var mountpoints []string
+	if err := pt.ForEachMountable(func(mnt disk.Mountable, path []disk.Entity) error {
+		mountpoints = append(mountpoints, mnt.GetMountpoint())
+		return nil
+	}); err != nil {
+		return err
+	}
+	// a filesystem without a mountpoint isn't mounted, so it is no parent
+	belowOtherFilesystem := func(mountpoint string) bool {
+		return slices.ContainsFunc(mountpoints, func(parent string) bool {
+			return parent != "" && parent != "/" && strings.HasPrefix(mountpoint, parent+"/")
+		})
+	}
+	for _, mountpoint := range mountpoints {
+		if mountpoint == "" {
+			continue
+		}
+		if err := checkComposefsMountpoint(bd.rootTree, mountpoint, belowOtherFilesystem(mountpoint)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkComposefsMountpoint checks one mountpoint for checkComposefsMountpoints.
+// belowFilesystem says whether it is below another filesystem of the partition
+// table, so that it needn't exist in the image.
+func checkComposefsMountpoint(tree bootccontainer.RootTree, mountpoint string, belowFilesystem bool) error {
+	if slices.Contains([]string{"/", "/boot", "/boot/efi"}, mountpoint) || osbuild.IsVarMountpoint(mountpoint) {
+		return nil
+	}
+	fail := func(err error) error {
+		return fmt.Errorf("cannot mount a filesystem at %s with this container image, which is installed with the composefs backend: %w", mountpoint, err)
+	}
+	if strings.HasPrefix(mountpoint, "/boot/") {
+		return fail(fmt.Errorf("bootc manages /boot"))
+	}
+	for _, reserved := range composefsReservedMountpoints {
+		if mountpoint == reserved || strings.HasPrefix(mountpoint, reserved+"/") {
+			return fail(fmt.Errorf("%s is mounted by bootc or systemd", reserved))
+		}
+	}
+	if belowFilesystem {
+		return nil
+	}
+	if err := tree.CheckMountpoint(mountpoint); err != nil {
+		return fail(err)
+	}
+	return nil
+}
+
 func (t *bootcImageType) RequiredBlueprintOptions() []string {
 	return nil
 }
@@ -393,6 +463,10 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 	}
 	img.OSCustomizations.Directories, err = blueprint.DirectoryCustomizationsToFsNodeDirectories(dc)
 	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := t.checkComposefsMountpoints(pt, img.DiskCustomizations.MountConfiguration); err != nil {
 		return nil, nil, err
 	}
 

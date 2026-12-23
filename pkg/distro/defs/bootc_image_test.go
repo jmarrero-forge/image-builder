@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/osbuild/blueprint/pkg/blueprint"
@@ -1055,6 +1056,8 @@ func TestComposefsCustomizations(t *testing.T) {
 		expectErr      string
 		// stage types that must be in the image pipeline
 		expectStages []string
+		// the kernel command line mounts these
+		expectMounts []string
 	}{
 		"empty": {},
 		"kernel": {
@@ -1066,6 +1069,7 @@ func TestComposefsCustomizations(t *testing.T) {
 			customizations: &blueprint.Customizations{
 				Filesystem: []blueprint.FilesystemCustomization{{Mountpoint: "/var/log", MinSize: 1 * datasizes.GiB}},
 			},
+			expectMounts: []string{"/var/log"},
 		},
 		"partitioning mode": {
 			customizations: &blueprint.Customizations{
@@ -1077,6 +1081,7 @@ func TestComposefsCustomizations(t *testing.T) {
 			customizations: &blueprint.Customizations{
 				Disk: lvm("/var/log"),
 			},
+			expectMounts: []string{"/var/log"},
 		},
 		"bootloader": {
 			customizations: &blueprint.Customizations{
@@ -1160,6 +1165,13 @@ func TestComposefsCustomizations(t *testing.T) {
 			for _, stage := range tc.expectStages {
 				assert.Contains(t, stages, stage)
 			}
+			var mounts []string
+			for _, karg := range installOpts.Kargs {
+				if mountExtra, ok := strings.CutPrefix(karg, "systemd.mount-extra="); ok {
+					mounts = append(mounts, strings.Split(mountExtra, ":")[1])
+				}
+			}
+			assert.Equal(t, tc.expectMounts, mounts)
 		})
 	}
 }
