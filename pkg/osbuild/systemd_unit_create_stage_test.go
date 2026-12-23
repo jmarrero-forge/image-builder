@@ -7,6 +7,7 @@ import (
 
 	"github.com/osbuild/image-builder/internal/common"
 	"github.com/osbuild/image-builder/internal/testdisk"
+	"github.com/osbuild/image-builder/pkg/datasizes"
 	"github.com/osbuild/image-builder/pkg/disk"
 	"github.com/stretchr/testify/assert"
 )
@@ -729,5 +730,135 @@ func TestGenSystemdMountStages(t *testing.T) {
 
 			assert.Equal(tc.expectedStages, stages)
 		})
+	}
+}
+
+func TestGenSystemdMountExtraKargs(t *testing.T) {
+	lvm := func(lvs ...disk.PayloadEntity) disk.PartitionTable {
+		vg := &disk.LVMVolumeGroup{Name: "vg"}
+		for _, payload := range lvs {
+			vg.LogicalVolumes = append(vg.LogicalVolumes, disk.LVMLogicalVolume{Size: 1 * datasizes.GiB, Payload: payload})
+		}
+		return disk.PartitionTable{
+			Type: disk.PT_GPT,
+			Partitions: []disk.Partition{
+				{
+					Size:    1 * datasizes.GiB,
+					Payload: &disk.Filesystem{Type: "ext4", UUID: "8f1f2d8b-1e0e-4d4c-9b6c-4e4e2b6f0a01", Mountpoint: "/boot", FSTabOptions: "defaults"},
+				},
+				{Size: 10 * datasizes.GiB, Payload: vg},
+			},
+		}
+	}
+	bootc := []string{"/", "/boot", "/boot/efi"}
+
+	testPTs := testdisk.TestPartitionTables()
+	for _, tc := range []struct {
+		name  string
+		pt    disk.PartitionTable
+		skip  []string
+		kargs []string
+		err   string
+	}{
+		{
+			name:  "plain, only bootc's",
+			pt:    testPTs["plain"],
+			skip:  bootc,
+			kargs: []string{},
+		},
+		{
+			name: "plain, all",
+			pt:   testPTs["plain"],
+			kargs: []string{
+				"systemd.mount-extra=UUID=3112efb3-3b6f-4fad-bdeb-445e54d8cac4:/:xfs:defaults",
+				"systemd.mount-extra=UUID=1407bf28-e80a-4bf0-8cf7-57812428b076:/boot:xfs:defaults",
+				// vfat volume IDs keep their case
+				"systemd.mount-extra=UUID=7B77-95E7:/boot/efi:vfat:defaults,uid=0,gid=0,umask=077,shortname=winnt",
+			},
+		},
+		{
+			name: "swap",
+			pt:   testPTs["plain-swap"],
+			skip: bootc,
+			kargs: []string{
+				"systemd.swap-extra=UUID=3112efb3-3b6f-4fad-bdeb-445e54d8cac4:defaults",
+			},
+		},
+		{
+			name: "btrfs subvolume",
+			pt:   testPTs["btrfs"],
+			skip: bootc,
+			kargs: []string{
+				"systemd.mount-extra=UUID=3112efb3-3b6f-4fad-bdeb-445e54d8cac4:/var:btrfs:subvol=var",
+			},
+		},
+		{
+			name: "lvm, sorted by mountpoint, swap last, lowercase UUIDs, default options",
+			pt: lvm(
+				&disk.Filesystem{Type: "xfs", UUID: "11111111-1111-1111-1111-111111111111", Mountpoint: "/", FSTabOptions: "defaults"},
+				&disk.Swap{UUID: "55555555-5555-5555-5555-555555555555", FSTabOptions: "defaults,pri=1"},
+				&disk.Filesystem{Type: "ext4", UUID: "AAAAAAAA-2222-2222-2222-222222222222", Mountpoint: "/var/log/audit", FSTabOptions: "defaults"},
+				&disk.Filesystem{Type: "xfs", UUID: "33333333-3333-3333-3333-333333333333", Mountpoint: "/var/log", FSTabOptions: "defaults,nodev"},
+				&disk.Filesystem{Type: "xfs", UUID: "66666666-6666-6666-6666-666666666666", Mountpoint: "/data"},
+				&disk.Filesystem{Type: "ext4", UUID: "44444444-4444-4444-4444-444444444444", Mountpoint: "/var"},
+			),
+			skip: bootc,
+			kargs: []string{
+				"systemd.mount-extra=UUID=66666666-6666-6666-6666-666666666666:/data:xfs:defaults",
+				"systemd.mount-extra=UUID=44444444-4444-4444-4444-444444444444:/var:ext4:defaults",
+				"systemd.mount-extra=UUID=33333333-3333-3333-3333-333333333333:/var/log:xfs:defaults,nodev",
+				"systemd.mount-extra=UUID=aaaaaaaa-2222-2222-2222-222222222222:/var/log/audit:ext4:defaults",
+				"systemd.swap-extra=UUID=55555555-5555-5555-5555-555555555555:defaults,pri=1",
+			},
+		},
+		{
+			name: "escaped colons",
+			pt: lvm(
+				&disk.Filesystem{Type: "xfs", UUID: "33333333-3333-3333-3333-333333333333", Mountpoint: "/var/log", FSTabOptions: "context=system_u:object_r:var_log_t:s0"},
+				&disk.Filesystem{Type: "btrfs", UUID: "77777777-7777-7777-7777-777777777777", Mountpoint: "/var/lib/data", FSTabOptions: "subvol=data,compress=zstd:1"},
+			),
+			skip: bootc,
+			kargs: []string{
+				`systemd.mount-extra=UUID=77777777-7777-7777-7777-777777777777:/var/lib/data:btrfs:subvol=data,compress=zstd\x3a1`,
+				`systemd.mount-extra=UUID=33333333-3333-3333-3333-333333333333:/var/log:xfs:context=system_u\x3aobject_r\x3avar_log_t\x3as0`,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pt := tc.pt
+			pt.GenerateUUIDs(rand.New(rand.NewSource(13))) // #nosec G404
+
+			kargs, err := GenSystemdMountExtraKargs(&pt, tc.skip)
+			if tc.err != "" {
+				assert.EqualError(t, err, tc.err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.kargs, kargs)
+		})
+	}
+}
+
+func TestGenSystemdMountExtraKargsNoUUID(t *testing.T) {
+	pt := disk.PartitionTable{
+		Type: disk.PT_GPT,
+		Partitions: []disk.Partition{
+			{Size: 1 * datasizes.GiB, Payload: &disk.Filesystem{Type: "xfs", Label: "data", Mountpoint: "/var/data"}},
+		},
+	}
+	_, err := GenSystemdMountExtraKargs(&pt, nil)
+	assert.EqualError(t, err, "cannot mount /var/data with a kernel argument: it has no UUID")
+}
+
+func TestEscapeMountExtraField(t *testing.T) {
+	for _, tc := range []struct{ in, out string }{
+		{"defaults", "defaults"},
+		{"/var/log", "/var/log"},
+		{"compress=zstd:1", `compress=zstd\x3a1`},
+		{`a\b`, `a\x5cb`},
+		{"a b\tc", `a\x20b\x09c`},
+		{`"q'`, `\x22q\x27`},
+	} {
+		assert.Equal(t, tc.out, escapeMountExtraField(tc.in), tc.in)
 	}
 }

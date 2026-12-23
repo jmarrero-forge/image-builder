@@ -176,7 +176,110 @@ func (t *bootcImageType) SupportedBlueprintOptions() []string {
 	if bd.unifiedKernel && t.Image == "bootc_disk" {
 		return []string{"customizations.disk", "name", "version", "description"}
 	}
+	// Most customizations are applied to the ostree deployment, which an
+	// image installed with the composefs backend doesn't have. The disk and
+	// filesystem customizations only shape the partition table, the kernel
+	// command line is still bootc's to write, and the ignition stamp and the
+	// grub2 console configuration only go to /boot.
+	if t.composefsDisk() {
+		return []string{"customizations.bootloader", "customizations.disk", "customizations.filesystem", "customizations.ignition", "customizations.kernel.append", "name", "version", "description"}
+	}
 	return append(t.ImageTypeYAML.Blueprint.SupportedOptions, "name", "version", "description")
+}
+
+// checkComposefsVarFilesystem returns an error if the partition table has a
+// filesystem on /var itself that a composefs image wouldn't use, because
+// bootc's initramfs mounts its own /var over it. installKargs are the kernel
+// arguments passed to the installation, which come after the image's kargs.d
+// on the kernel command line.
+func (t *bootcImageType) checkComposefsVarFilesystem(pt *disk.PartitionTable, installKargs []string) error {
+	bd := t.arch.distro.(*BootcDistro)
+	if !t.composefsDisk() || pt.FindMountable("/var") == nil {
+		return nil
+	}
+	kargs := append(slices.Clone(bd.kargsD), installKargs...)
+	if err := bd.composefsVar.CheckVarFilesystem(kargs); err != nil {
+		return fmt.Errorf("cannot use a separate /var filesystem with this container image, which is installed with the composefs backend: %w. To use one, the image needs [var] mount = \"none\" in /usr/lib/composefs/setup-root-conf.toml, an initramfs regenerated with it, and no systemd.volatile=state; otherwise only put directories below /var on separate filesystems", err)
+	}
+	return nil
+}
+
+// composefsDisk returns whether the image type is a disk installed with the
+// composefs backend that bootc writes BLS entries for: not a UKI or aboot
+// image, which have the boot command line built in.
+func (t *bootcImageType) composefsDisk() bool {
+	bd := t.arch.distro.(*BootcDistro)
+	return t.Image == "bootc_disk" && bd.composefs && !bd.unifiedKernel && !bd.containerType.IsAboot()
+}
+
+// composefsReservedMountpoints are where a filesystem would cover what
+// bootc's composefs backend or systemd mounts: the composefs image's /usr,
+// the state directory's /etc, the physical root at /sysroot, and the API
+// filesystems. /boot is bootc's too, except for the ESP at /boot/efi.
+var composefsReservedMountpoints = []string{"/dev", "/etc", "/proc", "/run", "/sys", "/sysroot", "/usr"}
+
+// checkComposefsMountpoints returns an error if a filesystem of the partition
+// table can't be mounted at boot on a composefs image, whose root filesystem
+// is read-only: its mountpoint must exist in the image and not be one that
+// bootc or systemd mounts. Filesystems on /var and below are mounted on the
+// writable /var, as are those below another filesystem of the partition
+// table, on which systemd creates the mountpoint; /, /boot and the ESP are
+// bootc's. Nothing is checked with the "none" mount configuration, which
+// mounts nothing.
+func (t *bootcImageType) checkComposefsMountpoints(pt *disk.PartitionTable, mountConfiguration osbuild.MountConfiguration) error {
+	bd := t.arch.distro.(*BootcDistro)
+	if !t.composefsDisk() || mountConfiguration == osbuild.MOUNT_CONFIGURATION_NONE {
+		return nil
+	}
+	var mountpoints []string
+	if err := pt.ForEachMountable(func(mnt disk.Mountable, path []disk.Entity) error {
+		mountpoints = append(mountpoints, mnt.GetMountpoint())
+		return nil
+	}); err != nil {
+		return err
+	}
+	// a filesystem without a mountpoint isn't mounted, so it is no parent
+	belowOtherFilesystem := func(mountpoint string) bool {
+		return slices.ContainsFunc(mountpoints, func(parent string) bool {
+			return parent != "" && parent != "/" && strings.HasPrefix(mountpoint, parent+"/")
+		})
+	}
+	for _, mountpoint := range mountpoints {
+		if mountpoint == "" {
+			continue
+		}
+		if err := checkComposefsMountpoint(bd.rootTree, mountpoint, belowOtherFilesystem(mountpoint)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkComposefsMountpoint checks one mountpoint for checkComposefsMountpoints.
+// belowFilesystem says whether it is below another filesystem of the partition
+// table, so that it needn't exist in the image.
+func checkComposefsMountpoint(tree bootccontainer.RootTree, mountpoint string, belowFilesystem bool) error {
+	if slices.Contains([]string{"/", "/boot", "/boot/efi"}, mountpoint) || osbuild.IsVarMountpoint(mountpoint) {
+		return nil
+	}
+	fail := func(err error) error {
+		return fmt.Errorf("cannot mount a filesystem at %s with this container image, which is installed with the composefs backend: %w", mountpoint, err)
+	}
+	if strings.HasPrefix(mountpoint, "/boot/") {
+		return fail(fmt.Errorf("bootc manages /boot"))
+	}
+	for _, reserved := range composefsReservedMountpoints {
+		if mountpoint == reserved || strings.HasPrefix(mountpoint, reserved+"/") {
+			return fail(fmt.Errorf("%s is mounted by bootc or systemd", reserved))
+		}
+	}
+	if belowFilesystem {
+		return nil
+	}
+	if err := tree.CheckMountpoint(mountpoint); err != nil {
+		return fail(err)
+	}
+	return nil
 }
 
 func (t *bootcImageType) RequiredBlueprintOptions() []string {
@@ -196,6 +299,11 @@ func (t *bootcImageType) checkOptions(bp *blueprint.Blueprint) ([]string, error)
 
 	if err := distro.ValidateConfig(t, *bp); err != nil {
 		errPrefix := fmt.Sprintf("blueprint validation failed for image type %q", t.Name())
+		// Unlike for the other image types, the customizations wouldn't
+		// just be ignored: an image without its users can't be logged into.
+		if t.composefsDisk() {
+			return nil, fmt.Errorf("%s: %w: the container image is installed with the composefs backend, where image-builder can only partition the disk, set kernel arguments and write the ignition and grub2 console configuration to /boot; put other customizations in the container image instead", errPrefix, err)
+		}
 		// NOTE (validation-warnings): appending to warnings now, because this
 		// is breaking a lot of things the service
 		errAsWarning := fmt.Errorf("%s: %w", errPrefix, err)
@@ -291,6 +399,10 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 	img.Bootloader = bd.bootloader
 	img.UnifiedKernel = bd.unifiedKernel
 	img.Aboot = bd.containerType.IsAboot()
+	img.Composefs = bd.composefs
+	if t.composefsDisk() && options.Subscription != nil {
+		return nil, nil, fmt.Errorf("subscription is not supported for image type %q: the container image is installed with the composefs backend, which has no deployment to register", t.Name())
+	}
 	img.InstallVarMounts = bd.installVarMounts
 	img.InstallDeferVar = bd.installDeferVar
 
@@ -349,6 +461,9 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 		return nil, nil, err
 	}
 	img.PartitionTable = pt
+	if err := t.checkComposefsVarFilesystem(pt, img.OSCustomizations.KernelOptionsAppend); err != nil {
+		return nil, nil, err
+	}
 
 	// Check Directory/File Customizations are valid
 	dc := customizations.GetDirectories()
@@ -368,6 +483,10 @@ func (t *bootcImageType) manifestForDisk(bp *blueprint.Blueprint, options distro
 	}
 	img.OSCustomizations.Directories, err = blueprint.DirectoryCustomizationsToFsNodeDirectories(dc)
 	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := t.checkComposefsMountpoints(pt, img.DiskCustomizations.MountConfiguration); err != nil {
 		return nil, nil, err
 	}
 

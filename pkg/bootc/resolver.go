@@ -234,18 +234,39 @@ func (c *Container) ResolveInfo(variant string) (*Info, error) {
 	bootcInfo.DefaultRootFs = bootcInstallConfig.Filesystem.Root.Type
 	bootcInfo.Bootloader = bootcInstallConfig.Bootloader
 
-	unifiedKernel, containerType, err := c.bootArtifacts()
+	artifacts, err := c.bootArtifacts()
 	if err != nil {
 		return nil, err
 	}
-	bootcInfo.UnifiedKernel = unifiedKernel
-	bootcInfo.ContainerType = containerType
+	bootcInfo.UnifiedKernel = artifacts.Kernel.Unified
+	bootcInfo.ContainerType = artifacts.Type
+	bootcInfo.Kargs = artifacts.Kargs
+
+	composefs, err := defaultsToComposefs(c.RootFS())
+	if err != nil {
+		return nil, err
+	}
+	bootcInfo.Composefs = composefs
+	if composefs {
+		bootcInfo.ComposefsVar, err = readSetupRootVar(c.RootFS())
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	features, err := c.Features()
 	if err != nil {
 		return nil, err
 	}
 	bootcInfo.setInstallFeatures(features)
+
+	// only grub/BLS composefs images get mounts that need it
+	if bootcInfo.Composefs && !bootcInfo.UnifiedKernel && !bootcInfo.ContainerType.IsAboot() {
+		bootcInfo.RootTree, err = readRootTree(c.RootFS())
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	size, err := getContainerSize(c.ref, c.storeOpts)
 	if err != nil {
@@ -398,17 +419,29 @@ func (c *Container) InitrdModules(kver string) ([]string, error) {
 
 // UnifiedKernel finds out if the kernel inside the bootc container is unified
 func (c *Container) UnifiedKernel() (bool, error) {
-	unified, _, err := c.bootArtifacts()
-	return unified, err
+	artifacts, err := c.bootArtifacts()
+	return artifacts.Kernel.Unified, err
 }
 
 // HasAboot finds out if the bootc container has an aboot image.
 func (c *Container) HasAboot() (bool, error) {
-	_, containerType, err := c.bootArtifacts()
-	return containerType.IsAboot(), err
+	artifacts, err := c.bootArtifacts()
+	return artifacts.Type.IsAboot(), err
 }
 
-func (c *Container) bootArtifacts() (bool, ContainerType, error) {
+// bootcInspect is the output of "bootc container inspect --json"
+type bootcInspect struct {
+	Type ContainerType `json:"type"`
+	// The kernel arguments of /usr/lib/bootc/kargs.d for the container's
+	// architecture
+	Kargs  []string `json:"kargs"`
+	Kernel struct {
+		Version string `json:"version"`
+		Unified bool   `json:"unified"`
+	} `json:"kernel"`
+}
+
+func (c *Container) bootArtifacts() (bootcInspect, error) {
 	args := []string{"exec"}
 	args = append(args, c.storeOpts...)
 	args = append(args, c.id, "bootc", "container", "inspect", "--json")
@@ -419,25 +452,17 @@ func (c *Container) bootArtifacts() (bool, ContainerType, error) {
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 2 {
 			// NOTE: the 'bootc container inspect' was added in version 1.12.0, which was not in RHEL-10.1.
 			// Treat exit value '2' as a non-error, since it means the command is not available and return false.
-			return false, "", nil
+			return bootcInspect{}, nil
 		}
-		return false, "", fmt.Errorf("failed to run bootc container inspect: %w, output:\n%s", err, output)
+		return bootcInspect{}, fmt.Errorf("failed to run bootc container inspect: %w, output:\n%s", err, output)
 	}
 
-	var bootcInspect struct {
-		Type   ContainerType `json:"type"`
-		Kargs  []string      `json:"kargs"`
-		Kernel struct {
-			Version string `json:"version"`
-			Unified bool   `json:"unified"`
-		} `json:"kernel"`
+	var inspect bootcInspect
+	if err := json.Unmarshal(output, &inspect); err != nil {
+		return bootcInspect{}, fmt.Errorf("failed to unmarshal bootc inspect : %w", err)
 	}
 
-	if err := json.Unmarshal(output, &bootcInspect); err != nil {
-		return false, "", fmt.Errorf("failed to unmarshal bootc inspect : %w", err)
-	}
-
-	return bootcInspect.Kernel.Unified, bootcInspect.Type, nil
+	return inspect, nil
 }
 
 // TODO: query bootc's features through an API rather than parsing

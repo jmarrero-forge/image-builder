@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/osbuild/image-builder/internal/common"
@@ -46,6 +47,9 @@ type RawBootcImage struct {
 	UnifiedKernel bool
 	Aboot         bool
 	Bootloader    *string
+	// The image is composefs-native, so bootc installs it with the
+	// composefs backend even without a unified kernel
+	Composefs bool
 	// The installer's bootc initializes filesystems mounted at /var
 	InstallVarMounts bool
 	// The installer's bootc can skip seeding /var (--defer-var)
@@ -156,36 +160,71 @@ func buildHomedirPaths(users []users.User) []osbuild.MkdirStagePath {
 
 // hasPostInstallStages returns whether the installed deployment gets the
 // stages that customize it, which also configure how its filesystems are
-// mounted (filesystemConfigStages). UKI and aboot images don't get them.
+// mounted (filesystemConfigStages). They work on the ostree deployment,
+// which the org.osbuild.ostree.deployment mount finds, so images installed
+// with the composefs backend don't get them: a composefs install has no
+// ostree deployment, and the state directory of its deployment is named
+// after the digest of the composefs image, which only exists once bootc has
+// built it during the installation.
 func (p *RawBootcImage) hasPostInstallStages() bool {
-	return !p.UnifiedKernel && !p.Aboot
+	return !p.composefs()
 }
 
 // composefs returns whether the image is installed with bootc's composefs
-// backend, as far as it is known here.
+// backend: unified kernels and aboot payloads require it, and
+// composefs-native images default to it.
 func (p *RawBootcImage) composefs() bool {
-	return p.UnifiedKernel || p.Aboot
+	return p.Composefs || p.UnifiedKernel || p.Aboot
 }
 
 // mountsVarAtBoot returns whether the filesystems at /var and below are
 // mounted over the deployment's /var at boot by what the post-install
 // stages configure: only then can bootc leave its own /var unseeded
-// (--defer-var). That takes an fstab entry, or a mount unit on ostree. On
-// composefs, bootc's initramfs bind-mounts its state directory over /var
-// unless fstab has an entry for /var, which a mount unit doesn't count as,
-// so the empty state directory would hide the filled filesystem.
+// (--defer-var). On composefs, bootc's initramfs bind-mounts its state
+// directory over /var, so the empty state directory would hide a filled
+// /var filesystem.
 func (p *RawBootcImage) mountsVarAtBoot() bool {
 	if !p.hasPostInstallStages() {
 		return false
 	}
 	switch p.DiskCustomizations.MountConfiguration {
-	case osbuild.MOUNT_CONFIGURATION_FSTAB:
+	case osbuild.MOUNT_CONFIGURATION_FSTAB, osbuild.MOUNT_CONFIGURATION_UNITS:
 		return true
-	case osbuild.MOUNT_CONFIGURATION_UNITS:
-		return !p.composefs()
 	default:
 		return false
 	}
+}
+
+// composefsBootcMountpoints are the mountpoints that bootc itself sets up on
+// composefs: / with root=, a separate /boot with its own systemd.mount-extra
+// argument, and the ESP, which bootc mounts only while it updates the boot
+// entries.
+var composefsBootcMountpoints = []string{"/", "/boot", "/boot/efi"}
+
+// installKernelArgs returns the kernel arguments for the installation. On
+// composefs, with a kernel command line that bootc writes (not a unified
+// kernel or aboot), they also mount the other filesystems and swap areas
+// (systemd.mount-extra and systemd.swap-extra), because there are no
+// post-install stages to configure that. bootc does the same for a separate
+// /boot, rather than writing /etc/fstab, which a transient /etc would lose.
+// bootc writes them into the BLS entry, and upgrades, switches and rollbacks
+// keep them like the other kernel arguments. So both the "units" and the
+// "fstab" mount configurations become kernel arguments there, not mount
+// units or /etc/fstab entries; "none" means none.
+func (p *RawBootcImage) installKernelArgs() ([]string, error) {
+	// Unified kernels cannot have custom kernel options
+	if p.UnifiedKernel || p.Aboot {
+		return nil, nil
+	}
+	kargs := slices.Clone(p.OSCustomizations.KernelOptionsAppend)
+	if p.composefs() && p.DiskCustomizations.MountConfiguration != osbuild.MOUNT_CONFIGURATION_NONE {
+		mountKargs, err := osbuild.GenSystemdMountExtraKargs(p.PartitionTable, composefsBootcMountpoints)
+		if err != nil {
+			return nil, fmt.Errorf("cannot mount the filesystems at boot: %w", err)
+		}
+		kargs = append(kargs, mountKargs...)
+	}
+	return kargs, nil
 }
 
 func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
@@ -222,12 +261,16 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	if len(p.containerSpecs) != 1+len(p.PayloadContainers) {
 		return osbuild.Pipeline{}, fmt.Errorf("expected %d container(s) but got %v", 1+len(p.PayloadContainers), p.containerSpecs)
 	}
-	opts := &osbuild.BootcInstallToFilesystemOptions{}
-	// Unified kernels cannot have custom kernel options
-	if !p.UnifiedKernel && !p.Aboot {
-		opts.Kargs = p.OSCustomizations.KernelOptionsAppend
+	kargs, err := p.installKernelArgs()
+	if err != nil {
+		return osbuild.Pipeline{}, err
 	}
-	// Unified implies that the composefs backend must be used
+	opts := &osbuild.BootcInstallToFilesystemOptions{
+		Kargs: kargs,
+	}
+	// Ask for the backend even where bootc would pick it by itself: bootc
+	// reads the composefs-native markers from the root it runs in, which is
+	// the build container's when there is a separate one.
 	if p.composefs() {
 		opts.ComposeFS = common.ToPtr(true)
 	}
@@ -258,6 +301,15 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 
 	for _, stage := range osbuild.GenImageFinishStages(pt, p.filename) {
 		pipeline.AddStage(stage)
+	}
+
+	if p.composefs() && !p.UnifiedKernel && !p.Aboot {
+		// No deployment to customize, but /boot is the same as on ostree
+		bootStages, err := p.bootPartitionStages()
+		if err != nil {
+			return osbuild.Pipeline{}, err
+		}
+		pipeline.AddStages(bootStages...)
 	}
 
 	if p.hasPostInstallStages() {
@@ -412,50 +464,11 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 			postStages = append(postStages, stage)
 		}
 
-		// The ignition stamp must be created after bootc install, otherwise bootc will error out
-		// because the boot partition is not empty.
-		// That's why we have to pass `mount://boot/` and can't write to `tree://boot/`.
-		if p.OSCustomizations.Ignition != nil {
-			var ignitionStage *osbuild.Stage
-			if len(p.OSCustomizations.Ignition.ProvisioningURL) > 0 {
-				urls := strings.Fields(p.OSCustomizations.Ignition.ProvisioningURL)
-				opts := osbuild.IgnitionStageOptions{
-					Network: urls,
-					Target:  "mount://boot/",
-				}
-				ignitionStage = osbuild.NewIgnitionStage(&opts)
-			} else if p.OSCustomizations.Ignition.Empty {
-				opts := osbuild.IgnitionStageOptions{
-					Target: "mount://boot/",
-				}
-				ignitionStage = osbuild.NewIgnitionStage(&opts)
-			}
-			var err error
-			// We cannot reuse the existing mounts because the generated ostree mounts are shadowing /boot and the file ends up
-			// in the wrong place. We reuse the bootupd mount generator as it's enough for this. We just need /boot.
-			ignitionStage.Devices, ignitionStage.Mounts, err = osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
-			if err != nil {
-				return osbuild.Pipeline{}, fmt.Errorf("gen devices stage failed %w", err)
-			}
-			postStages = append(postStages, ignitionStage)
+		bootStages, err := p.bootPartitionStages()
+		if err != nil {
+			return osbuild.Pipeline{}, err
 		}
-
-		// Apply grub2 console configuration (terminal_input, terminal_output,
-		// serial) via the grub2.d stage which writes a drop-in config file
-		// under boot/grub2/. Like ignition, this writes to /boot so we use
-		// bootupd mounts.
-		if grub2dCfg := osbuild.NewGrub2DConfigFromGrub2Config(p.OSCustomizations.Grub2Config); grub2dCfg != nil {
-			grub2dOpts := &osbuild.Grub2DStageOptions{
-				Config: grub2dCfg,
-				Path:   "mount://boot/grub2/console.cfg",
-			}
-			grub2dStage := osbuild.NewGrub2DStage(grub2dOpts)
-			grub2dStage.Devices, grub2dStage.Mounts, err = osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
-			if err != nil {
-				return osbuild.Pipeline{}, fmt.Errorf("gen devices for grub2.d stage failed %w", err)
-			}
-			postStages = append(postStages, grub2dStage)
-		}
+		postStages = append(postStages, bootStages...)
 
 		pipeline.AddStages(postStages...)
 
@@ -487,6 +500,58 @@ func (p *RawBootcImage) serialize() (osbuild.Pipeline, error) {
 	}
 
 	return pipeline, nil
+}
+
+// bootPartitionStages returns the stages that write the ignition stamp and the
+// grub2 console configuration to /boot after the installation. They don't
+// need the deployment, so they work the same with ostree and composefs.
+func (p *RawBootcImage) bootPartitionStages() ([]*osbuild.Stage, error) {
+	var stages []*osbuild.Stage
+	var err error
+	// The ignition stamp must be created after bootc install, otherwise bootc will error out
+	// because the boot partition is not empty.
+	// That's why we have to pass `mount://boot/` and can't write to `tree://boot/`.
+	if p.OSCustomizations.Ignition != nil {
+		var ignitionStage *osbuild.Stage
+		if len(p.OSCustomizations.Ignition.ProvisioningURL) > 0 {
+			urls := strings.Fields(p.OSCustomizations.Ignition.ProvisioningURL)
+			opts := osbuild.IgnitionStageOptions{
+				Network: urls,
+				Target:  "mount://boot/",
+			}
+			ignitionStage = osbuild.NewIgnitionStage(&opts)
+		} else if p.OSCustomizations.Ignition.Empty {
+			opts := osbuild.IgnitionStageOptions{
+				Target: "mount://boot/",
+			}
+			ignitionStage = osbuild.NewIgnitionStage(&opts)
+		}
+		// We cannot reuse the existing mounts because the generated ostree mounts are shadowing /boot and the file ends up
+		// in the wrong place. We reuse the bootupd mount generator as it's enough for this. We just need /boot.
+		ignitionStage.Devices, ignitionStage.Mounts, err = osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
+		if err != nil {
+			return nil, fmt.Errorf("gen devices stage failed %w", err)
+		}
+		stages = append(stages, ignitionStage)
+	}
+
+	// Apply grub2 console configuration (terminal_input, terminal_output,
+	// serial) via the grub2.d stage which writes a drop-in config file
+	// under boot/grub2/. Like ignition, this writes to /boot so we use
+	// bootupd mounts.
+	if grub2dCfg := osbuild.NewGrub2DConfigFromGrub2Config(p.OSCustomizations.Grub2Config); grub2dCfg != nil {
+		grub2dOpts := &osbuild.Grub2DStageOptions{
+			Config: grub2dCfg,
+			Path:   "mount://boot/grub2/console.cfg",
+		}
+		grub2dStage := osbuild.NewGrub2DStage(grub2dOpts)
+		grub2dStage.Devices, grub2dStage.Mounts, err = osbuild.GenBootupdDevicesMounts(p.filename, p.PartitionTable, p.platform)
+		if err != nil {
+			return nil, fmt.Errorf("gen devices for grub2.d stage failed %w", err)
+		}
+		stages = append(stages, grub2dStage)
+	}
+	return stages, nil
 }
 
 // deploymentMounts returns the mounts presenting the ostree deployment as the
