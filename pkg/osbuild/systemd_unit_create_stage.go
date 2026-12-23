@@ -244,6 +244,22 @@ func NewSystemdUnitCreateStage(options *SystemdUnitCreateStageOptions) *Stage {
 	}
 }
 
+// fsSpecUUID returns the UUID of the filesystem with fsSpec as udev names
+// it in /dev/disk/by-uuid.
+func fsSpecUUID(fsSpec disk.FSSpec) string {
+	if isFATVolID(fsSpec.UUID) {
+		// vfat IDs aren't lowercased
+		return fsSpec.UUID
+	}
+	return strings.ToLower(fsSpec.UUID)
+}
+
+// fsSpecDevice returns the device node path for the filesystem with fsSpec,
+// as udev names it by its UUID.
+func fsSpecDevice(fsSpec disk.FSSpec) string {
+	return filepath.Join("/dev/disk/by-uuid", fsSpecUUID(fsSpec))
+}
+
 // GenSystemdMountStages generates a collection of
 // org.osbuild.systemd.unit.create stages with options to create systemd mount
 // units, one for each mountpoint in the partition table.
@@ -278,11 +294,7 @@ func GenSystemdMountStages(pt *disk.PartitionTable) ([]*Stage, error) {
 			},
 		}
 
-		device := filepath.Join("/dev/disk/by-uuid", strings.ToLower(fsSpec.UUID))
-		if isFATVolID(fsSpec.UUID) {
-			// vfat IDs aren't lowercased
-			device = filepath.Join("/dev/disk/by-uuid", fsSpec.UUID)
-		}
+		device := fsSpecDevice(fsSpec)
 
 		switch ent.GetFSType() {
 		case "swap":
@@ -338,4 +350,95 @@ func GenSystemdMountStages(pt *disk.PartitionTable) ([]*Stage, error) {
 	}
 
 	return mountStages, nil
+}
+
+// escapeMountExtraField escapes a field of a systemd.mount-extra or
+// systemd.swap-extra kernel argument. systemd-fstab-generator splits these at
+// colons and C-unescapes each field (EXTRACT_CUNESCAPE), so a colon, as in an
+// SELinux context= or a btrfs compress=zstd:1 mount option, is written as
+// \x3a; so are backslashes, quotes and whitespace, which the kernel command
+// line would otherwise split or interpret.
+func escapeMountExtraField(field string) string {
+	var b strings.Builder
+	for _, c := range []byte(field) {
+		switch {
+		case c == ':' || c == '\\' || c == '"' || c == '\'' || c <= ' ' || c == 0x7f:
+			fmt.Fprintf(&b, "\\x%02x", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// GenSystemdMountExtraKargs returns a systemd.mount-extra kernel argument for
+// each filesystem in the partition table, except those mounted at one of the
+// skipped mountpoints, and a systemd.swap-extra one for each swap area. The
+// mounts are sorted by mountpoint and followed by the swap areas.
+// systemd-fstab-generator turns them into mount and swap units at boot, as it
+// does for /etc/fstab entries. See systemd-fstab-generator(8).
+func GenSystemdMountExtraKargs(pt *disk.PartitionTable, skipMountpoints []string) ([]string, error) {
+	type extra struct {
+		swap       bool
+		mountpoint string
+		karg       string
+	}
+	var extras []extra
+
+	err := pt.ForEachFSTabEntity(func(ent disk.FSTabEntity, path []disk.Entity) error {
+		mountpoint := ent.GetFSFile()
+		swap := ent.GetFSType() == "swap"
+		if !swap && slices.Contains(skipMountpoints, mountpoint) {
+			return nil
+		}
+		fsSpec := ent.GetFSSpec()
+		if fsSpec.UUID == "" {
+			return fmt.Errorf("cannot mount %s with a kernel argument: it has no UUID", mountpoint)
+		}
+		fsOptions, err := ent.GetFSTabOptions()
+		if err != nil {
+			return err
+		}
+		mntOps := fsOptions.MntOps
+		if mntOps == "" {
+			mntOps = "defaults"
+		}
+		// systemd resolves UUID= as for /etc/fstab, and it keeps the
+		// command line shorter than a /dev/disk/by-uuid path
+		what := "UUID=" + fsSpecUUID(fsSpec)
+		key, fields := "systemd.mount-extra", []string{what, mountpoint, ent.GetFSType(), mntOps}
+		if swap {
+			key, fields = "systemd.swap-extra", []string{what, mntOps}
+		}
+		for idx, field := range fields {
+			fields[idx] = escapeMountExtraField(field)
+		}
+		extras = append(extras, extra{
+			swap:       swap,
+			mountpoint: mountpoint,
+			karg:       key + "=" + strings.Join(fields, ":"),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	slices.SortStableFunc(extras, func(a, b extra) int {
+		if a.swap != b.swap {
+			if a.swap {
+				return 1
+			}
+			return -1
+		}
+		if a.swap {
+			return 0
+		}
+		return strings.Compare(a.mountpoint, b.mountpoint)
+	})
+	kargs := make([]string, 0, len(extras))
+	for _, e := range extras {
+		kargs = append(kargs, e.karg)
+	}
+	return kargs, nil
 }
