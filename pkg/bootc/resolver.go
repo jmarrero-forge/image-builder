@@ -241,6 +241,12 @@ func (c *Container) ResolveInfo(variant string) (*Info, error) {
 	bootcInfo.UnifiedKernel = unifiedKernel
 	bootcInfo.ContainerType = containerType
 
+	composefs, err := defaultsToComposefs(c.RootFS())
+	if err != nil {
+		return nil, err
+	}
+	bootcInfo.Composefs = composefs
+
 	features, err := c.Features()
 	if err != nil {
 		return nil, err

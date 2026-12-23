@@ -29,6 +29,7 @@ var _ fs.FS = podmanUnshareFS{}
 var _ fs.ReadFileFS = podmanUnshareFS{}
 var _ fs.StatFS = podmanUnshareFS{}
 var _ fs.ReadDirFS = podmanUnshareFS{}
+var _ fs.ReadLinkFS = podmanUnshareFS{}
 
 func newPodmanUnshareFS(root string) podmanUnshareFS {
 	return podmanUnshareFS{root: root, argPrefix: []string{"podman", "unshare"}}
@@ -78,14 +79,42 @@ func (fsys podmanUnshareFS) ReadFile(name string) ([]byte, error) {
 // Internal stat that doesn't validate path
 func (fsys podmanUnshareFS) stat(op, name string) (fs.FileInfo, error) {
 	// -L => follows symlinks
-	out, err := fsys.run("stat", "-L", "-c", "%s"+fieldSep+"%F", fsys.fullPath(name))
+	return fsys.statArgs(op, name, "-L")
+}
+
+func (fsys podmanUnshareFS) statArgs(op, name string, args ...string) (fs.FileInfo, error) {
+	args = append(append([]string{"stat"}, args...), "-c", "%s"+fieldSep+"%F", fsys.fullPath(name))
+	out, err := fsys.run(args...)
 	if err != nil {
 		return nil, fsys.wrapErr(op, name, err)
 	}
 	parts := strings.SplitN(strings.TrimRight(string(out), "\n"), fieldSep, 2)
 	size, _ := strconv.ParseInt(parts[0], 10, 64)
-	isDir := len(parts) > 1 && parts[1] == "directory"
-	return fileInfo{name: path.Base(name), size: size, isDir: isDir}, nil
+	fileType := ""
+	if len(parts) > 1 {
+		fileType = parts[1]
+	}
+	return fileInfo{name: path.Base(name), size: size, isDir: fileType == "directory", isSymlink: fileType == "symbolic link"}, nil
+}
+
+// Lstat is Stat without following a final symlink.
+func (fsys podmanUnshareFS) Lstat(name string) (fs.FileInfo, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrInvalid}
+	}
+	return fsys.statArgs("lstat", name)
+}
+
+// ReadLink returns the target of the symlink name, as stored.
+func (fsys podmanUnshareFS) ReadLink(name string) (string, error) {
+	if !fs.ValidPath(name) {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
+	}
+	out, err := fsys.run("readlink", fsys.fullPath(name))
+	if err != nil {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: err}
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
 func (fsys podmanUnshareFS) Stat(name string) (fs.FileInfo, error) {
@@ -144,16 +173,20 @@ func (fsys podmanUnshareFS) Open(name string) (fs.File, error) {
 }
 
 type fileInfo struct {
-	name  string
-	size  int64
-	isDir bool
+	name      string
+	size      int64
+	isDir     bool
+	isSymlink bool
 }
 
 func (fi fileInfo) Name() string { return fi.name }
 func (fi fileInfo) Size() int64  { return fi.size }
 func (fi fileInfo) Mode() fs.FileMode {
-	if fi.isDir {
+	switch {
+	case fi.isDir:
 		return fs.ModeDir | 0555
+	case fi.isSymlink:
+		return fs.ModeSymlink | 0777
 	}
 	return 0444
 }

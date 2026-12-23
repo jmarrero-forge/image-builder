@@ -17,7 +17,7 @@ import (
 
 func newTestFS(t *testing.T, root string) podmanUnshareFS {
 	t.Helper()
-	for _, tool := range []string{"cat", "stat", "find", "test"} {
+	for _, tool := range []string{"cat", "stat", "find", "test", "readlink"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			// "test" is usually a shell builtin, resolve via sh if missing
 			if tool == "test" {
@@ -71,6 +71,41 @@ func TestPodmanUnshareFSStatFollowsSymlink(t *testing.T) {
 	fi, err := fs.Stat(fsys, "link")
 	require.NoError(t, err)
 	assert.True(t, fi.IsDir(), "stat should follow the symlink to the directory")
+}
+
+func TestPodmanUnshareFSLstatReadLink(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "real"), 0755))
+	require.NoError(t, os.Symlink("real", filepath.Join(root, "link")))
+	require.NoError(t, os.Symlink("/missing", filepath.Join(root, "dangling")))
+	fsys := newTestFS(t, root)
+
+	for _, tc := range []struct {
+		name    string
+		mode    fs.FileMode
+		target  string
+		missing bool
+	}{
+		{name: "real", mode: fs.ModeDir},
+		{name: "link", mode: fs.ModeSymlink, target: "real"},
+		{name: "dangling", mode: fs.ModeSymlink, target: "/missing"},
+		{name: "nope", missing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fi, err := fs.Lstat(fsys, tc.name)
+			if tc.missing {
+				assert.True(t, os.IsNotExist(err), "expected IsNotExist, got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.mode, fi.Mode().Type())
+			if tc.target != "" {
+				target, err := fs.ReadLink(fsys, tc.name)
+				require.NoError(t, err)
+				assert.Equal(t, tc.target, target)
+			}
+		})
+	}
 }
 
 func TestPodmanUnshareFSReadDir(t *testing.T) {
