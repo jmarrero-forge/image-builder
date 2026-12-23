@@ -1,6 +1,8 @@
 package defs
 
 import (
+	"encoding/json"
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/osbuild/image-builder/pkg/disk"
 	"github.com/osbuild/image-builder/pkg/disk/partition"
 	"github.com/osbuild/image-builder/pkg/distro"
+	"github.com/osbuild/image-builder/pkg/osbuild"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1019,4 +1022,161 @@ func TestNonUnifiedKernelCustomizationsStillSupported(t *testing.T) {
 	_, warnings, err := imgType.Manifest(bp, distro.ImageOptions{}, nil, common.ToPtr(int64(0)))
 	require.NoError(t, err)
 	assert.Empty(t, warnings, "non-UKI should not warn about user customization")
+}
+
+func TestComposefsCustomizations(t *testing.T) {
+	pass := "pass"
+	serial := "serial --unit=0 --speed=115200"
+	lvm := func(mountpoints ...string) *blueprint.DiskCustomization {
+		vg := blueprint.PartitionCustomization{
+			Type:    "lvm",
+			MinSize: 10 * datasizes.GiB,
+			VGCustomization: blueprint.VGCustomization{
+				Name: "vg",
+			},
+		}
+		for idx, mountpoint := range append([]string{"/"}, mountpoints...) {
+			vg.LogicalVolumes = append(vg.LogicalVolumes, blueprint.LVCustomization{
+				Name:    fmt.Sprintf("lv%d", idx),
+				MinSize: 1 * datasizes.GiB,
+				FilesystemTypedCustomization: blueprint.FilesystemTypedCustomization{
+					Mountpoint: mountpoint,
+					FSType:     "xfs",
+				},
+			})
+		}
+		return &blueprint.DiskCustomization{Partitions: []blueprint.PartitionCustomization{vg}}
+	}
+	notSupported := "the container image is installed with the composefs backend, where image-builder can only partition the disk"
+
+	for name, tc := range map[string]struct {
+		customizations *blueprint.Customizations
+		options        distro.ImageOptions
+		expectErr      string
+		// stage types that must be in the image pipeline
+		expectStages []string
+	}{
+		"empty": {},
+		"kernel": {
+			customizations: &blueprint.Customizations{
+				Kernel: &blueprint.KernelCustomization{Append: "quiet"},
+			},
+		},
+		"filesystem": {
+			customizations: &blueprint.Customizations{
+				Filesystem: []blueprint.FilesystemCustomization{{Mountpoint: "/var/log", MinSize: 1 * datasizes.GiB}},
+			},
+		},
+		"partitioning mode": {
+			customizations: &blueprint.Customizations{
+				PartitioningMode: "lvm",
+			},
+			expectErr: notSupported,
+		},
+		"disk": {
+			customizations: &blueprint.Customizations{
+				Disk: lvm("/var/log"),
+			},
+		},
+		"bootloader": {
+			customizations: &blueprint.Customizations{
+				Bootloader: &blueprint.BootloaderCustomization{
+					Grub2: &blueprint.Grub2Customization{TerminalInput: []string{"serial"}, Serial: &serial},
+				},
+			},
+			expectStages: []string{"org.osbuild.grub2.d"},
+		},
+		"ignition": {
+			customizations: &blueprint.Customizations{
+				Ignition: &blueprint.IgnitionCustomization{
+					FirstBoot: &blueprint.FirstBootIgnitionCustomization{ProvisioningURL: "http://example.com"},
+				},
+			},
+			expectStages: []string{"org.osbuild.ignition"},
+		},
+		"user": {
+			customizations: &blueprint.Customizations{
+				User: []blueprint.UserCustomization{{Name: "tester", Password: &pass}},
+			},
+			expectErr: notSupported,
+		},
+		"files": {
+			customizations: &blueprint.Customizations{
+				Files: []blueprint.FileCustomization{{Path: "/etc/myfile"}},
+			},
+			expectErr: notSupported,
+		},
+		"subscription": {
+			options: distro.ImageOptions{
+				Subscription: &subscription.ImageOptions{Organization: "2040324", ActivationKey: "my-secret-key"},
+			},
+			expectErr: "subscription is not supported for image type \"qcow2\"",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			imgType := NewTestBootcImageType(t, "qcow2")
+			bd := imgType.arch.distro.(*BootcDistro)
+			bd.composefs = true
+
+			bp := &blueprint.Blueprint{Customizations: tc.customizations}
+			mf, warnings, err := imgType.Manifest(bp, tc.options, nil, common.ToPtr(int64(0)))
+			if tc.expectErr != "" {
+				assert.ErrorContains(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Empty(t, warnings)
+
+			manifestJSON, err := mf.Serialize(nil, diskContainers, nil, nil, nil)
+			require.NoError(t, err)
+			var manifest struct {
+				Pipelines []struct {
+					Name   string `json:"name"`
+					Stages []struct {
+						Type    string          `json:"type"`
+						Options json.RawMessage `json:"options"`
+					} `json:"stages"`
+				} `json:"pipelines"`
+			}
+			require.NoError(t, json.Unmarshal(manifestJSON, &manifest))
+			var installOpts *osbuild.BootcInstallToFilesystemOptions
+			var stages []string
+			for _, pipeline := range manifest.Pipelines {
+				if pipeline.Name != "image" {
+					continue
+				}
+				for _, stage := range pipeline.Stages {
+					stages = append(stages, stage.Type)
+					if stage.Type == "org.osbuild.bootc.install-to-filesystem" {
+						installOpts = &osbuild.BootcInstallToFilesystemOptions{}
+						require.NoError(t, json.Unmarshal(stage.Options, installOpts))
+					}
+				}
+			}
+			require.NotNil(t, installOpts)
+			assert.Equal(t, common.ToPtr(true), installOpts.ComposeFS)
+			// no ostree deployment to apply customizations to
+			assert.NotContains(t, stages, "org.osbuild.users")
+			for _, stage := range tc.expectStages {
+				assert.Contains(t, stages, stage)
+			}
+		})
+	}
+}
+
+// UKIs keep reporting unsupported customizations as warnings.
+func TestComposefsUnifiedKernelCustomizationsWarn(t *testing.T) {
+	imgType := NewTestBootcImageType(t, "qcow2")
+	bd := imgType.arch.distro.(*BootcDistro)
+	bd.composefs = true
+	bd.unifiedKernel = true
+
+	pass := "pass"
+	bp := &blueprint.Blueprint{Customizations: &blueprint.Customizations{
+		User: []blueprint.UserCustomization{{Name: "tester", Password: &pass}},
+	}}
+	_, warnings, err := imgType.Manifest(bp, distro.ImageOptions{}, nil, common.ToPtr(int64(0)))
+	require.NoError(t, err)
+	require.NotEmpty(t, warnings)
+	assert.Contains(t, warnings[0], "not supported")
 }

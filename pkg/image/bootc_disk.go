@@ -25,6 +25,8 @@ type BootcDiskImage struct {
 	Bootloader    *string
 	UnifiedKernel bool
 	Aboot         bool
+	// The image is composefs-native: installed with the composefs backend
+	Composefs bool
 	// The installer's bootc initializes filesystems mounted at /var
 	InstallVarMounts bool
 	// The installer's bootc can skip seeding /var (--defer-var)
@@ -121,6 +123,7 @@ func (img *BootcDiskImage) InstantiateManifestFromContainers(m *manifest.Manifes
 	rawImage.Bootloader = img.Bootloader
 	rawImage.UnifiedKernel = img.UnifiedKernel
 	rawImage.Aboot = img.Aboot
+	rawImage.Composefs = img.Composefs
 	rawImage.TargetRef = img.TargetRef
 	rawImage.InstallVarMounts = img.InstallVarMounts
 	rawImage.InstallDeferVar = img.InstallDeferVar

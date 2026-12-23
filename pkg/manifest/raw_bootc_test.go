@@ -16,6 +16,7 @@ import (
 	"github.com/osbuild/image-builder/pkg/arch"
 	"github.com/osbuild/image-builder/pkg/container"
 	"github.com/osbuild/image-builder/pkg/customizations/fsnode"
+	"github.com/osbuild/image-builder/pkg/customizations/ignition"
 	"github.com/osbuild/image-builder/pkg/customizations/subscription"
 	"github.com/osbuild/image-builder/pkg/customizations/users"
 	"github.com/osbuild/image-builder/pkg/manifest"
@@ -140,10 +141,12 @@ func TestRawBootcImageNonAbootNoneStillNeedsESP(t *testing.T) {
 func TestRawBootcImageSerializeDeferVar(t *testing.T) {
 	type image struct {
 		name          string
+		composefs     bool
 		unifiedKernel bool
 		aboot         bool
 	}
 	ostree := image{name: "ostree"}
+	composefs := image{name: "composefs", composefs: true}
 	uki := image{name: "uki", unifiedKernel: true}
 	aboot := image{name: "aboot", aboot: true}
 	fstab := osbuild.MOUNT_CONFIGURATION_FSTAB
@@ -159,6 +162,9 @@ func TestRawBootcImageSerializeDeferVar(t *testing.T) {
 		{ostree, units, true, true},
 		{ostree, none, true, false},
 		{ostree, fstab, false, false},
+		{composefs, fstab, true, false},
+		{composefs, units, true, false},
+		{composefs, none, true, false},
 		{uki, fstab, true, false},
 		{uki, units, true, false},
 		{uki, none, true, false},
@@ -169,6 +175,7 @@ func TestRawBootcImageSerializeDeferVar(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/%s/defer=%v", tc.image.name, tc.mountConfig, tc.deferVar), func(t *testing.T) {
 			pipeline := makeFakeRawBootcPipeline()
 			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/var/opt", "/var/opt/app")
+			pipeline.Composefs = tc.image.composefs
 			pipeline.UnifiedKernel = tc.image.unifiedKernel
 			pipeline.Aboot = tc.image.aboot
 			pipeline.DiskCustomizations.MountConfiguration = tc.mountConfig
@@ -244,6 +251,112 @@ func TestRawBootcImageSerializeVarMounts(t *testing.T) {
 				}
 			}
 			assert.Equal(t, []string{"tree:///etc", "tree:///var", "tree:///var/opt", "tree:///var/opt/app"}, relabeled)
+		})
+	}
+}
+
+func TestRawBootcImageSerializeComposefs(t *testing.T) {
+	type image struct {
+		name          string
+		composefs     bool
+		unifiedKernel bool
+		aboot         bool
+	}
+	ostree := image{name: "ostree"}
+	composefs := image{name: "composefs", composefs: true}
+	uki := image{name: "uki", unifiedKernel: true}
+	aboot := image{name: "aboot", aboot: true}
+	ukiComposefs := image{name: "uki-composefs", composefs: true, unifiedKernel: true}
+	fstab := osbuild.MOUNT_CONFIGURATION_FSTAB
+	units := osbuild.MOUNT_CONFIGURATION_UNITS
+	none := osbuild.MOUNT_CONFIGURATION_NONE
+	for _, tc := range []struct {
+		image       image
+		mountConfig osbuild.MountConfiguration
+		// expected
+		composefs   bool
+		kargs       bool
+		postInstall bool
+	}{
+		{image: ostree, mountConfig: units, kargs: true, postInstall: true},
+		{image: ostree, mountConfig: fstab, kargs: true, postInstall: true},
+		{image: ostree, mountConfig: none, kargs: true, postInstall: true},
+		{image: composefs, mountConfig: units, composefs: true, kargs: true},
+		{image: composefs, mountConfig: fstab, composefs: true, kargs: true},
+		{image: composefs, mountConfig: none, composefs: true, kargs: true},
+		{image: uki, mountConfig: units, composefs: true},
+		{image: ukiComposefs, mountConfig: units, composefs: true},
+		{image: aboot, mountConfig: units, composefs: true},
+	} {
+		t.Run(fmt.Sprintf("%s/%s", tc.image.name, tc.mountConfig), func(t *testing.T) {
+			pipeline := makeFakeRawBootcPipeline()
+			pipeline.PartitionTable = testdisk.MakeFakePartitionTable("/", "/boot", "/boot/efi", "/var/opt", "/var/opt/app")
+			pipeline.Composefs = tc.image.composefs
+			pipeline.UnifiedKernel = tc.image.unifiedKernel
+			pipeline.Aboot = tc.image.aboot
+			pipeline.DiskCustomizations.MountConfiguration = tc.mountConfig
+			pipeline.InstallVarMounts = true
+			pipeline.OSCustomizations.KernelOptionsAppend = []string{"karg1"}
+			pipeline.OSCustomizations.Users = []users.User{{Name: "alice"}}
+			serialized, err := pipeline.Serialize()
+			require.NoError(t, err)
+
+			stage := findStage("org.osbuild.bootc.install-to-filesystem", serialized.Stages)
+			require.NotNil(t, stage)
+			opts := stage.Options.(*osbuild.BootcInstallToFilesystemOptions)
+			if tc.composefs {
+				assert.Equal(t, common.ToPtr(true), opts.ComposeFS)
+			} else {
+				assert.Nil(t, opts.ComposeFS)
+			}
+
+			if tc.kargs {
+				assert.Equal(t, []string{"karg1"}, opts.Kargs)
+			} else {
+				assert.Empty(t, opts.Kargs)
+			}
+
+			// Only ostree has a deployment for the post-install stages.
+			assert.Equal(t, tc.postInstall, findStage("org.osbuild.users", serialized.Stages) != nil)
+			for _, stage := range serialized.Stages {
+				if !tc.postInstall {
+					assert.Equal(t, -1, findMountIdx(stage.Mounts, "org.osbuild.ostree.deployment"), stage.Type)
+				}
+			}
+		})
+	}
+}
+
+func TestRawBootcImageSerializeComposefsBootStages(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		composefs     bool
+		unifiedKernel bool
+		expectStages  bool
+	}{
+		{name: "ostree", expectStages: true},
+		{name: "composefs", composefs: true, expectStages: true},
+		{name: "uki", composefs: true, unifiedKernel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeline := makeFakeRawBootcPipeline()
+			pipeline.Composefs = tc.composefs
+			pipeline.UnifiedKernel = tc.unifiedKernel
+			pipeline.OSCustomizations.Grub2Config = &osbuild.GRUB2Config{Serial: "serial --unit=0 --speed=115200"}
+			pipeline.OSCustomizations.Ignition = &ignition.FirstBootOptions{ProvisioningURL: "http://example.com"}
+			serialized, err := pipeline.Serialize()
+			require.NoError(t, err)
+
+			// both only write to /boot, through the bootupd mounts
+			for _, stageType := range []string{"org.osbuild.ignition", "org.osbuild.grub2.d"} {
+				stage := findStage(stageType, serialized.Stages)
+				if !tc.expectStages {
+					assert.Nil(t, stage, stageType)
+					continue
+				}
+				require.NotNil(t, stage, stageType)
+				assert.Equal(t, []string{"/", "/boot", "/boot/efi"}, mountTargets(stage.Mounts), stageType)
+			}
 		})
 	}
 }
